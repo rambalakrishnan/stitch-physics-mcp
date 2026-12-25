@@ -370,7 +370,7 @@ Notes:
 - binds the form to the exact validated authorization request (`client_id`, `redirect_uri`, `response_type`, `scope`, `state`, PKCE challenge/method, `resource`, `issuer`) plus a timestamp; tampering any field breaks the HMAC, and posts after 10 minutes are rejected;
 - sends no `Set-Cookie`, so cross-origin OAuth popups/iframes work even when the browser blocks third-party cookies (the library's cookie-bound `beginConsent()` / `approveConsent()` helpers are not used);
 - forbids framing (`Content-Security-Policy` with `frame-ancestors 'none'` and `X-Frame-Options: DENY`) and sends `Referrer-Policy: no-referrer`; a cross-site page cannot read the token or submit a valid form;
-- has a strict CSP (`default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; base-uri 'none'`).
+- has a strict CSP (`default-src 'none'; style-src 'unsafe-inline'; form-action 'self' <validated client redirect origin>; base-uri 'none'; frame-ancestors 'none'`). The redirect origin is taken from the validated `redirectUri`; browsers enforce `form-action` on the 302 response that follows the form POST, so a bare `form-action 'self'` makes Chrome block the redirect back to the client and leave the consent page on screen.
 
 `POST /authorize` accepts `csrf` and `decision=approve|deny`. It verifies the HMAC and timestamp (allowing 60 seconds of future clock skew), recovers the original `AuthRequest`, then:
 
@@ -453,6 +453,7 @@ Use the local Worker (`npm run dev`, `MCP_SERVER_URL=http://localhost:8787/mcp`)
 | `invalid_token` on `/mcp` | Live requests | Token expired/revoked, wrong resource audience (`MCP_SERVER_URL` mismatch), or missing `Authorization: Bearer`. |
 | CIMD clients rejected while DCR works | Metadata | Ensure `compatibility_flags` includes `global_fetch_strictly_public` and `clientIdMetadataDocumentEnabled: true`. |
 | Consent POST returns 400 "expired or is invalid" | `/authorize` | Form token older than 10 minutes, tampered, or `CONSENT_HMAC_SECRET` rotated between GET and POST; restart the app's sign-in flow. |
+| Clicking Allow leaves the same consent page on screen | `/authorize` | Browser blocked the post-form 302 because CSP `form-action` lacks the client redirect origin; ensure `form-action 'self' <redirect origin>` is emitted from the validated `redirectUri`. |
 | `node:http` import error on Workers | Build/bundle | Never import `src/http.ts` from the Worker; it is Node-only. |
 | Preview deploy fails on bindings/secrets | Preview build | Configure Preview settings with `OAUTH_KV`, `MCP_SERVER_URL`, and `CONSENT_HMAC_SECRET`, or disable previews. |
 | Tests fail after schema change | Local | Run `npm run check`; update `tests/tools.test.ts` expectations if the contract changed intentionally. |

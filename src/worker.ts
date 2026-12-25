@@ -123,11 +123,13 @@ async function handleAuthorize(request: Request, env: Env): Promise<Response> {
       const authRequest = await helpers.parseAuthRequest(request);
       const details = await helpers.describeConsent(authRequest);
       const csrf = await signConsentToken(authRequest, env.CONSENT_HMAC_SECRET);
+      // Browsers enforce form-action on the 302 that follows the form POST.
+      // Allow 'self' for the POST target and the validated client redirect origin.
+      const redirectOrigin = new URL(authRequest.redirectUri).origin;
       const headers = new Headers({
         "Content-Type": "text/html; charset=utf-8",
         "Cache-Control": "no-store",
-        "Content-Security-Policy":
-          "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'",
+        "Content-Security-Policy": `default-src 'none'; style-src 'unsafe-inline'; form-action 'self' ${redirectOrigin}; base-uri 'none'; frame-ancestors 'none'`,
         "X-Frame-Options": "DENY",
         "Referrer-Policy": "no-referrer",
       });
