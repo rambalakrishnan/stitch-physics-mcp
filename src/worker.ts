@@ -3,9 +3,10 @@ import {
   CimdFetchError,
   OAuthProvider,
 } from "@cloudflare/workers-oauth-provider";
-import type { ConsentDescription } from "@cloudflare/workers-oauth-provider";
+import type { AuthRequest, ConsentDescription } from "@cloudflare/workers-oauth-provider";
 import { createMcpHandler } from "agents/mcp/server";
 import { env } from "cloudflare:workers";
+import { signConsentToken, verifyConsentToken } from "./consent-csrf.js";
 import { createStitchPhysicsMcpServer } from "./server.js";
 
 const SERVICE_NAME = "stitch-physics-mcp";
@@ -44,7 +45,30 @@ function renderScopeList(scopes: ReadonlyArray<string>): string {
     .join("");
 }
 
-function renderConsentPage(details: ConsentDescription, handle: string): string {
+const ERROR_RESPONSE_PARAMETERS: ReadonlyArray<string> = [
+  "error",
+  "error_description",
+  "error_uri",
+  "state",
+  "iss",
+];
+
+function accessDeniedRedirect(request: AuthRequest): string {
+  const redirect = new URL(request.redirectUri);
+  for (const key of ERROR_RESPONSE_PARAMETERS) {
+    redirect.searchParams.delete(key);
+  }
+  redirect.searchParams.set("error", "access_denied");
+  if (request.state) {
+    redirect.searchParams.set("state", request.state);
+  }
+  if (request.issuer) {
+    redirect.searchParams.set("iss", request.issuer);
+  }
+  return redirect.href;
+}
+
+function renderConsentPage(details: ConsentDescription, csrf: string): string {
   const clientName = escapeHtml(details.clientName);
   const redirectHost = escapeHtml(details.redirectHost);
   const publisher = details.clientDomain
@@ -81,7 +105,7 @@ ${loopbackWarning}
 <ul>${renderScopeList(details.scope)}</ul>
 <p class="muted">${SERVICE_NAME} exposes deterministic crochet math, row-math verification, chart rendering, and yarn substitution tools. The tools do not read or modify any account data.</p>
 <form method="post">
-<input type="hidden" name="handle" value="${escapeHtml(handle)}">
+<input type="hidden" name="csrf" value="${escapeHtml(csrf)}">
 <div class="actions">
 <button type="submit" name="decision" value="approve">Allow</button>
 <button type="submit" name="decision" value="deny">Deny</button>
@@ -98,41 +122,55 @@ async function handleAuthorize(request: Request, env: Env): Promise<Response> {
     if (request.method === "GET") {
       const authRequest = await helpers.parseAuthRequest(request);
       const details = await helpers.describeConsent(authRequest);
-      const consent = await helpers.beginConsent(authRequest);
-      const headers = new Headers(consent.headers);
-      headers.set("Content-Type", "text/html; charset=utf-8");
-      headers.set(
-        "Content-Security-Policy",
-        "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'",
-      );
-      return new Response(renderConsentPage(details, consent.handle), { status: 200, headers });
+      const csrf = await signConsentToken(authRequest, env.CONSENT_HMAC_SECRET);
+      const headers = new Headers({
+        "Content-Type": "text/html; charset=utf-8",
+        "Cache-Control": "no-store",
+        "Content-Security-Policy":
+          "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'",
+        "X-Frame-Options": "DENY",
+        "Referrer-Policy": "no-referrer",
+      });
+      return new Response(renderConsentPage(details, csrf), { status: 200, headers });
     }
 
     if (request.method === "POST") {
       const form = await request.formData();
-      const handleValue = form.get("handle");
+      const csrf = form.get("csrf");
       const decision = form.get("decision");
-      if (typeof handleValue !== "string" || handleValue.length === 0) {
-        return textResponse("Missing authorization handle. Start again from the app.", 400);
+      if (typeof csrf !== "string" || csrf.length === 0) {
+        return textResponse("Missing authorization token. Start again from the app.", 400);
       }
       if (decision !== "approve" && decision !== "deny") {
         return textResponse("Missing authorization decision.", 400);
       }
-      if (decision === "deny") {
-        const denied = await helpers.denyConsent(request, handleValue);
-        return new Response(null, { status: 302, headers: new Headers(denied.headers) });
+      const authRequest = await verifyConsentToken(csrf, env.CONSENT_HMAC_SECRET);
+      if (authRequest === null) {
+        return textResponse(
+          "This authorization expired or is invalid. Start again from the app.",
+          400,
+        );
       }
-      const approved = await helpers.approveConsent(request, handleValue);
+      if (decision === "deny") {
+        return new Response(null, {
+          status: 302,
+          headers: {
+            Location: accessDeniedRedirect(authRequest),
+            "Cache-Control": "no-store",
+          },
+        });
+      }
       const { redirectTo } = await helpers.completeAuthorization({
-        request: approved.request,
+        request: authRequest,
         userId: PUBLIC_USER_ID,
         metadata: {},
-        scope: approved.request.scope,
+        scope: authRequest.scope,
         props: { userId: PUBLIC_USER_ID },
       });
-      const headers = new Headers(approved.headers);
-      headers.set("Location", redirectTo);
-      return new Response(null, { status: 302, headers });
+      return new Response(null, {
+        status: 302,
+        headers: { Location: redirectTo, "Cache-Control": "no-store" },
+      });
     }
 
     return new Response(null, { status: 405, headers: { Allow: "GET, HEAD, POST" } });
@@ -175,6 +213,15 @@ const resourceUrl = env.MCP_SERVER_URL.trim();
 if (resourceUrl.length === 0) {
   throw new Error(
     "MCP_SERVER_URL secret is required: set it to the exact public /mcp URL for this Worker.",
+  );
+}
+
+if (
+  typeof env.CONSENT_HMAC_SECRET !== "string" ||
+  env.CONSENT_HMAC_SECRET.length < 32
+) {
+  throw new Error(
+    "CONSENT_HMAC_SECRET secret is required and must be at least 32 characters to sign consent forms.",
   );
 }
 

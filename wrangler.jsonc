@@ -13,7 +13,7 @@
   },
   "secrets": {
     // Deployment-specific values live in Worker secrets, never in the repo.
-    "required": ["MCP_SERVER_URL"]
+    "required": ["MCP_SERVER_URL", "CONSENT_HMAC_SECRET"]
   },
   "kv_namespaces": [
     {

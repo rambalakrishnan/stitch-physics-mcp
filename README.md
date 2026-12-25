@@ -46,7 +46,8 @@ Key design choices:
 - **MCP SDK v2** (`@modelcontextprotocol/server`) with Zod v4 schemas. Cloudflare's `agents/mcp/server` `createMcpHandler` serves MCP 2026-07-28 and 2025-era stateless clients without a Durable Object, protocol session, or SQL database. Each request gets a fresh `McpServer`.
 - **Strict TypeScript**: `strict`, `noUncheckedIndexedAccess`, `exactOptionalPropertyTypes`, `noUnusedLocals`, `noUnusedParameters`, `verbatimModuleSyntax`. No `any`, no non-null assertions, no unsafe casts. Mutually exclusive inputs use discriminated unions; nullable fields are explicit `null`.
 - **OAuth 2.1** via `@cloudflare/workers-oauth-provider` `OAuthProvider` (one Worker acts as authorization server and its only resource server). Grants, codes, clients, and tokens live in the `OAUTH_KV` KV namespace; secrets are stored hashed and props encrypted.
-- **Deployment-specific values never live in the repo.** The public `/mcp` URL is the required Worker secret `MCP_SERVER_URL` (declared in `wrangler.jsonc` under `secrets.required`). The only account-specific value in `wrangler.jsonc` is the opaque KV namespace ID required to bind `OAUTH_KV`.
+- **Cookie-free consent CSRF**: `/authorize` embeds an HMAC-SHA-256 token signed with `CONSENT_HMAC_SECRET` (10-minute TTL) over the validated authorization request. Cross-origin OAuth popups/iframes with third-party cookies blocked can approve; cross-site forgery fails because attackers cannot read the token and framing is blocked by CSP/`X-Frame-Options`.
+- **Deployment-specific values never live in the repo.** The public `/mcp` URL and the consent HMAC key are required Worker secrets `MCP_SERVER_URL` and `CONSENT_HMAC_SECRET` (declared in `wrangler.jsonc` under `secrets.required`). The only account-specific value in `wrangler.jsonc` is the opaque KV namespace ID required to bind `OAUTH_KV`.
 
 ## Project layout
 
@@ -64,18 +65,20 @@ Key design choices:
 │   │   └── yarn-substitution.ts
 │   ├── schemas.ts               # Zod v4 input schemas + inferred types
 │   ├── server.ts                # createStitchPhysicsMcpServer(): McpServer + 4 registerTool calls
+│   ├── consent-csrf.ts          # HMAC-SHA-256 signed hidden CSRF tokens for /authorize consent
 │   ├── worker.ts                # Cloudflare Worker: OAuthProvider + MCP handler + consent UI
 │   ├── env.d.ts                 # global Env augmentation (OAUTH_PROVIDER helper)
 │   ├── index.ts                 # stdio transport entrypoint
 │   └── http.ts                  # local Node HTTP transport entrypoint
 ├── tests/
+│   ├── consent-csrf.test.ts     # HMAC consent CSRF token tests
 │   └── tools.test.ts            # node:test suite for all four tools
 ├── docs/
 │   ├── DEPLOYMENT.md            # install, Cloudflare Workers Builds, OAuth, Gemini, API runbook
 │   └── TOOLS.md                 # tool-by-tool input/output reference
 ├── wrangler.jsonc               # Worker name, compatibility, secrets.required, OAUTH_KV binding
 ├── worker-configuration.d.ts    # generated Env bindings (wrangler types --no-include-runtime)
-├── .dev.vars.example            # local MCP_SERVER_URL template
+├── .dev.vars.example            # local MCP_SERVER_URL + CONSENT_HMAC_SECRET template
 ├── package.json
 └── tsconfig.json
 ```
@@ -123,7 +126,7 @@ MCP_BEARER_TOKEN="dev-secret" PORT=8787 npm run start:http
 ### Local Worker with the real OAuth flow
 
 ```sh
-cp .dev.vars.example .dev.vars   # MCP_SERVER_URL="http://localhost:8787/mcp"
+cp .dev.vars.example .dev.vars   # MCP_SERVER_URL + CONSENT_HMAC_SECRET
 npm run dev                      # wrangler dev on http://localhost:8787
 ```
 
@@ -132,7 +135,7 @@ npm run dev                      # wrangler dev on http://localhost:8787
 - Protected resource metadata: `http://localhost:8787/.well-known/oauth-protected-resource/mcp`
 - Consent page: reached through the OAuth flow (`/authorize`); it shows the client name, redirect host, scope `mcp:read`, and Allow/Deny buttons.
 
-Local HTTP is not a browser secure context for the `__Host-` consent cookie in every browser; use MCP Inspector or curl with an explicit cookie jar if the consent step loops locally. Production runs on HTTPS.
+The `/authorize` consent form uses a stateless HMAC-signed hidden CSRF token instead of browser cookies, so it works in cross-origin OAuth popups and over plain HTTP localhost. Production runs on HTTPS.
 
 ## Deploy on Cloudflare (GitHub → Workers Builds)
 
@@ -141,7 +144,7 @@ The **Deploy to Cloudflare** flow uses the repository connected to the `stitch-p
 High-level requirements:
 
 1. **KV namespace**: create a KV namespace and put its ID in `wrangler.jsonc` → `kv_namespaces[0].id` (binding `OAUTH_KV`).
-2. **Required secret**: set `MCP_SERVER_URL` on the Worker to the exact public URL clients call, e.g. `https://<your-domain>/mcp`. The repo only commits the secret *name* (`secrets.required` in `wrangler.jsonc`); the value lives in Cloudflare. The Worker also derives its allowed `Host` and browser `Origin` hostnames from this URL.
+2. **Required secrets**: set `MCP_SERVER_URL` on the Worker to the exact public URL clients call, e.g. `https://<your-domain>/mcp`, and set `CONSENT_HMAC_SECRET` to a random value of at least 32 characters (for example `openssl rand -base64 32`). The repo only commits the secret *names* (`secrets.required` in `wrangler.jsonc`); the values live in Cloudflare. The Worker derives its allowed `Host` and browser `Origin` hostnames from `MCP_SERVER_URL`, and uses `CONSENT_HMAC_SECRET` to HMAC-sign the 10-minute CSRF token in `/authorize` consent forms.
 3. **Worker name**: the Cloudflare Worker name must equal `name` in `wrangler.jsonc` (`stitch-physics-mcp`), and the Workers Builds production branch must be `main`.
 4. **Public hostname**: attach a Cloudflare Custom Domain to the Worker (`PUT /accounts/{account_id}/workers/domains`, or the dashboard). Cloudflare creates the DNS record and TLS certificate automatically. A Worker Route alone does not create DNS. `wrangler.jsonc` sets `workers_dev: false`; if you prefer the `workers.dev` endpoint instead, enable it in Cloudflare and flip that flag.
 5. **Push** to `main`. Watch build status and logs with the Workers Builds API (see [`docs/DEPLOYMENT.md`](docs/DEPLOYMENT.md#verify-a-deployment-with-the-cloudflare-api)).
@@ -154,6 +157,7 @@ Full step-by-step instructions, API commands, permission requirements, Gemini Ap
 | --- | --- | --- | --- | --- |
 | `MCP_SERVER_URL` | Secret | Cloudflare Worker secret (or `.dev.vars` locally) | Yes | Canonical public URL of the MCP endpoint (for example `https://<your-domain>/mcp`). Every OAuth grant and access token is bound to this exact audience; the Worker also derives the allowed `Host`/`Origin` hostname from it. |
 | `OAUTH_KV` | KV namespace binding | `wrangler.jsonc` | Yes | Stores OAuth clients, codes, grants, and hashed tokens. |
+| `CONSENT_HMAC_SECRET` | Secret | Cloudflare Worker secret (or `.dev.vars` locally) | Yes | At least 32 characters. HMAC-SHA-256 key that signs the hidden CSRF token on `/authorize` consent forms (10-minute TTL); no consent cookie or KV transaction is used. |
 | `MCP_BEARER_TOKEN` | Env var | Local Node HTTP process only | No | If non-empty, `/mcp` requires `Authorization: Bearer <value>`. |
 | `PORT` | Env var | Local Node HTTP process only | No | Listen port, default `8787`. |
 
@@ -167,7 +171,7 @@ The Worker has no other bindings, Durable Objects, D1 databases, or R2 buckets.
 | `/.well-known/oauth-authorization-server` | GET/HEAD | None | RFC 8414 authorization server metadata (issuer, endpoints, PKCE methods, DCR endpoint, CIMD support). |
 | `/.well-known/oauth-protected-resource/mcp` | GET/HEAD | None | RFC 9728 protected resource metadata (`resource`, `authorization_servers`, `scopes_supported`). |
 | `/oauth/register` | POST | None | RFC 7591 dynamic client registration (used by Gemini Apps). |
-| `/authorize` | GET/POST | Browser consent | OAuth authorization endpoint with a framed-blocking, CSRF-bound Allow/Deny page. |
+| `/authorize` | GET/POST | Browser consent | OAuth authorization endpoint with a framed-blocking Allow/Deny page whose CSRF token is HMAC-signed into a hidden form input. |
 | `/oauth/token` | POST | Client auth + PKCE | Authorization code exchange, refresh-token rotation, and RFC 7009 token revocation. |
 | `/health` | GET/HEAD | None | `{"status":"ok","service":"stitch-physics-mcp"}`. |
 

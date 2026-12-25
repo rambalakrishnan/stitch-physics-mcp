@@ -62,12 +62,13 @@ MCP_BEARER_TOKEN="dev-secret" PORT=8787 npm run start:http
 cp .dev.vars.example .dev.vars
 # .dev.vars is gitignored and must contain:
 # MCP_SERVER_URL="http://localhost:8787/mcp"
+# CONSENT_HMAC_SECRET="<at least 32 characters>"
 npm run dev
 ```
 
 `wrangler dev` runs the Worker in the same `workerd` runtime used in production. The library accepts plain `http` only on loopback hosts for local development.
 
-Local browser caveat: the OAuth consent helpers set `__Host-oauth-*` cookies with `Secure; HttpOnly; SameSite=Lax`. Some browsers refuse `Secure` cookies on plain `http://localhost`, which makes the consent POST lose its binding cookie. Use MCP Inspector, a browser that treats localhost as a secure context, or curl with an explicit cookie jar when exercising the OAuth flow locally.
+Consent does not use cookies: `/authorize` embeds an HMAC-signed hidden `csrf` token (10-minute TTL) in the form, so it works in every browser over plain loopback HTTP and in cross-origin OAuth popups where third-party cookies are blocked. Both `MCP_SERVER_URL` and `CONSENT_HMAC_SECRET` must be present in `.dev.vars`.
 
 ## 3. How the Cloudflare deployment works
 
@@ -164,7 +165,20 @@ Why this is a secret and not a plain `vars` entry: the repository is public and 
 
 To change it later, repeat the `PUT` and redeploy (or changing the secret creates a new version). Changing the URL changes the OAuth token audience; existing clients must re-authorize against the new resource URL.
 
-### 4.3 Public hostname: Custom Domain or `workers.dev`
+### 4.3 Required Worker secret: `CONSENT_HMAC_SECRET`
+
+A random string of at least 32 characters that HMAC-SHA-256-signs the hidden CSRF token on `/authorize` consent forms (10-minute TTL). The Worker fails at startup if it is missing or shorter than 32 characters. `wrangler.jsonc` declares both required secrets: `secrets.required: ["MCP_SERVER_URL", "CONSENT_HMAC_SECRET"]`.
+
+```sh
+SECRET=$(openssl rand -base64 32)
+curl -s -X PUT -H "$AUTH" -H "Content-Type: application/json" \
+  --data "$(jq -nc --arg text "$SECRET" '{name:"CONSENT_HMAC_SECRET", text:$text, type:"secret_text"}')" \
+  "$API/accounts/$ACCOUNT_ID/workers/scripts/stitch-physics-mcp/secrets" | jq '{success, result}'
+```
+
+Rotating the secret invalidates consent pages that are already open (their POST fails with 400 and the authorization must be restarted). Issued tokens and refresh tokens are unaffected.
+
+### 4.4 Public hostname: Custom Domain or `workers.dev`
 
 A Worker **Route** only forwards traffic for a hostname that already resolves through a proxied DNS record. A Route alone does not create DNS; without a DNS record the hostname returns NXDOMAIN (`Status: 3`). Use a Cloudflare **Custom Domain** when the Worker is the origin: Cloudflare creates the proxied DNS record and TLS certificate and routes every path to the Worker.
 
@@ -191,7 +205,7 @@ A disabled `workers.dev` route returns `404` with Cloudflare error `1042` even t
 
 The `createMcpHandler` wrapper derives `allowedHostnames` and `allowedOriginHostnames` from `MCP_SERVER_URL` for non-loopback hosts, so a Custom Domain works without hardcoding the hostname in the repo. Browser clients must send an `Origin` matching that hostname; non-browser MCP clients send no `Origin` and remain valid. Loopback URLs keep the SDK's localhost validation defaults.
 
-### 4.4 GitHub → Workers Builds linkage
+### 4.5 GitHub → Workers Builds linkage
 
 In the Cloudflare dashboard: Worker `stitch-physics-mcp` → **Settings → Builds** → connect the GitHub repository, production branch `main`, root `/`, deploy command `npx wrangler deploy`, build command empty. Build settings are retained in Cloudflare.
 
@@ -303,6 +317,7 @@ This repository uses one Worker with the combined `OAuthProvider` from `@cloudfl
   - `resourceMetadata.resource = env.MCP_SERVER_URL` (exact canonical `/mcp` URL; becomes every token's audience).
   - `resourceMetadata.authorization_servers = [new URL(env.MCP_SERVER_URL).origin]`.
   - The MCP handler derives `allowedHostnames` and `allowedOriginHostnames` from the `MCP_SERVER_URL` hostname (loopback keeps localhost defaults).
+  - `/authorize` CSRF tokens are HMAC-SHA-256-signed with `CONSENT_HMAC_SECRET` and carry a 10-minute timestamp; no consent cookie or KV transaction is used.
   - `authorization_endpoint = /authorize`, `token_endpoint = /oauth/token`, `registration_endpoint = /oauth/register`, `revocation_endpoint = /oauth/token` (RFC 7009).
   - `scopesSupported: ["mcp:read"]`, `requiredScopes: ["mcp:read"]`.
   - `clientIdMetadataDocumentEnabled: true` (requires `global_fetch_strictly_public`).
@@ -348,19 +363,21 @@ Notes:
 
 ### 7.3 Consent page and identity model
 
-`GET /authorize` calls `parseAuthRequest()` (validates client, exact redirect URI, response type, resource, PKCE), `describeConsent()`, and `beginConsent()`. The rendered page:
+`GET /authorize` calls `parseAuthRequest()` (validates client, exact redirect URI, response type, resource, PKCE) and `describeConsent()`. It then builds a **stateless CSRF token** implemented in `src/consent-csrf.ts`: `base64url(JSON { request, issuedAt }) + "." + base64url(HMAC-SHA-256(payload, CONSENT_HMAC_SECRET))` with a 10-minute TTL, rendered as `<input type="hidden" name="csrf">`. No cookie is set and nothing is written to KV. The page:
 
 - escapes every client-supplied value (`clientName`, `clientDomain`, redirect host, scopes);
 - displays the client name, a warning that registration names are self-asserted unless a verified CIMD domain is present, the redirect hostname, a stronger warning for loopback redirects, and the `mcp:read` scope;
-- is bound to the browser with an HttpOnly, Secure, SameSite=Lax `__Host-` cookie and a single-use `handle` kept server-side in KV for 10 minutes;
-- forbids framing (`Content-Security-Policy` with `frame-ancestors 'none'`, plus `X-Frame-Options: DENY`);
+- binds the form to the exact validated authorization request (`client_id`, `redirect_uri`, `response_type`, `scope`, `state`, PKCE challenge/method, `resource`, `issuer`) plus a timestamp; tampering any field breaks the HMAC, and posts after 10 minutes are rejected;
+- sends no `Set-Cookie`, so cross-origin OAuth popups/iframes work even when the browser blocks third-party cookies (the library's cookie-bound `beginConsent()` / `approveConsent()` helpers are not used);
+- forbids framing (`Content-Security-Policy` with `frame-ancestors 'none'` and `X-Frame-Options: DENY`) and sends `Referrer-Policy: no-referrer`; a cross-site page cannot read the token or submit a valid form;
 - has a strict CSP (`default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; base-uri 'none'`).
 
-`POST /authorize` accepts only `decision=approve|deny` and the handle. Deny returns `error=access_denied` to the client. Approve calls `approveConsent()` then `completeAuthorization()` with:
+`POST /authorize` accepts `csrf` and `decision=approve|deny`. It verifies the HMAC and timestamp (allowing 60 seconds of future clock skew), recovers the original `AuthRequest`, then:
 
-- fixed `userId: "public"`;
-- the approved (requested) scope list;
-- `props: { userId: "public" }` (encrypted at rest; available to tools via `getMcpAuthContext()` if ever needed).
+- **deny** returns a `302` to the client redirect URI with `error=access_denied`, the client's `state`, and `iss` (RFC 9207);
+- **approve** calls `completeAuthorization()` directly with fixed `userId: "public"`, the requested scope list, and `props: { userId: "public" }` (encrypted at rest; available to tools via `getMcpAuthContext()` if ever needed).
+
+Missing, tampered, or expired tokens return `400 This authorization expired or is invalid. Start again from the app.`; a missing token or decision returns a `400 Missing authorization token/decision`.
 
 There is **no login and no user account**: the four tools compute results from input only and never read personal data. OAuth here satisfies client requirements and gives a revocable, resource-bound credential, not access control over private data. Anyone who can reach `/authorize` and click Allow can grant themselves access. If you need an allowlist or real sign-in, either:
 
@@ -388,7 +405,7 @@ Common Gemini-specific failures:
 | Authorization opens and immediately errors `invalid_scope` | Client requested a scope not in `scopesSupported`; use only `mcp:read` (advertised in the `401` challenge and protected-resource metadata). |
 | `invalid_redirect_uri` | Client's `redirect_uri` does not exactly match its DCR-registered list (loopback port rules apply; remote http is never accepted). |
 | 401 on every `/mcp` call after linking | `MCP_SERVER_URL` does not exactly match the URL Gemini calls (host/path/trailing slash matter), or the token was issued for another resource. |
-| Consent page loops locally | Secure `__Host-` cookie rejected over plain http; use https or a client that handles it. |
+| Consent POST returns 400 "expired or is invalid" | The hidden form token is older than 10 minutes, was tampered with, or `CONSENT_HMAC_SECRET` rotated between GET and POST; restart the consent flow. |
 | Token refresh fails after a while with `invalid_grant` | The grant expired (30-day lifetime) or its idle window elapsed; the client must re-run the authorization flow. |
 
 ### 7.5 Revocation and cleanup
@@ -404,8 +421,8 @@ Use the local Worker (`npm run dev`, `MCP_SERVER_URL=http://localhost:8787/mcp`)
 
 1. `POST /oauth/register` with `client_name`, `redirect_uris`, `grant_types: ["authorization_code","refresh_token"]`, `response_types: ["code"]`, `token_endpoint_auth_method: "none"`. Save `client_id`.
 2. Generate a PKCE verifier/challenge (`S256` base64url SHA-256).
-3. `GET /authorize?client_id=...&redirect_uri=http://localhost:9999/cb&response_type=code&state=...&code_challenge=...&code_challenge_method=S256&resource=http://localhost:8787/mcp` with a cookie jar. Expect `200` HTML and `Set-Cookie: __Host-oauth-consent-...`.
-4. Extract the hidden `handle` from the HTML. `POST /authorize` with the cookie jar and form `handle=...&decision=approve`. Expect `302` to the redirect URI with `code`, `state`, `iss`.
+3. `GET /authorize?client_id=...&redirect_uri=http://localhost:9999/cb&response_type=code&state=...&code_challenge=...&code_challenge_method=S256&resource=http://localhost:8787/mcp`. Expect `200` HTML with a hidden `name="csrf"` input and **no `Set-Cookie`** — the consent flow is cookie-free.
+4. Extract the hidden `csrf` value from the HTML. `POST /authorize` with form `csrf=...&decision=approve` and **no cookies**. Expect `302` to the redirect URI with `code`, `state`, `iss`. (On a fresh GET, `decision=deny` returns `302` with `error=access_denied`; tampering `csrf` returns `400`.)
 5. `POST /oauth/token` form-encoded with `grant_type=authorization_code`, `code`, `redirect_uri`, `client_id`, `code_verifier`. Expect `access_token`, `refresh_token`, `expires_in`, `scope`, `resource`.
 6. Call `POST /mcp` with `Authorization: Bearer <access_token>` (MCP JSON-RPC: `initialize`, `notifications/initialized`, `tools/list`, `tools/call`). Expect JSON or SSE depending on request/response mode.
 7. `POST /oauth/token` with `grant_type=refresh_token&refresh_token=...&client_id=...`. Expect a new access token and rotated refresh token.
@@ -422,7 +439,8 @@ Use the local Worker (`npm run dev`, `MCP_SERVER_URL=http://localhost:8787/mcp`)
 | Error | Where | Fix |
 | --- | --- | --- |
 | `MCP_SERVER_URL secret is required` at Worker startup | Worker module init | Set the Worker secret `MCP_SERVER_URL` to the exact public `/mcp` URL, then redeploy/refresh. |
-| Deploy fails: required secret missing | Workers Builds log | `secrets.required` validation failed; set `MCP_SERVER_URL` before pushing. |
+| `CONSENT_HMAC_SECRET secret is required...` at Worker startup | Worker module init | Set a random Worker secret `CONSENT_HMAC_SECRET` of at least 32 characters, then redeploy/refresh. |
+| Deploy fails: required secret missing | Workers Builds log | `secrets.required` validation failed; set both `MCP_SERVER_URL` and `CONSENT_HMAC_SECRET` before pushing. |
 | Build fails: `The name in your Wrangler configuration file ... must match` | Workers Builds log | Keep `name` in `wrangler.jsonc` equal to the dashboard Worker name. |
 | Build fails: `Missing entry-point` | Workers Builds log | Ensure `main` is `src/worker.ts` and the repo root is `/`. |
 | `404` / Cloudflare error `1042` on `*.workers.dev` | Live URL | The `workers.dev` route is disabled (or `workers_dev: false` in `wrangler.jsonc`). Use the configured Custom Domain, or enable the route (`POST .../subdomain` with `{"enabled":true}`) and flip `workers_dev`. |
@@ -434,7 +452,7 @@ Use the local Worker (`npm run dev`, `MCP_SERVER_URL=http://localhost:8787/mcp`)
 | `invalid_target` | `/authorize` or `/oauth/token` | The `resource` parameter must match `MCP_SERVER_URL` exactly (or be omitted). |
 | `invalid_token` on `/mcp` | Live requests | Token expired/revoked, wrong resource audience (`MCP_SERVER_URL` mismatch), or missing `Authorization: Bearer`. |
 | CIMD clients rejected while DCR works | Metadata | Ensure `compatibility_flags` includes `global_fetch_strictly_public` and `clientIdMetadataDocumentEnabled: true`. |
-| Local browser consent loops | Local `/authorize` | Secure `__Host-` cookie over http; use https/MCP Inspector/curl jar. |
+| Consent POST returns 400 "expired or is invalid" | `/authorize` | Form token older than 10 minutes, tampered, or `CONSENT_HMAC_SECRET` rotated between GET and POST; restart the app's sign-in flow. |
 | `node:http` import error on Workers | Build/bundle | Never import `src/http.ts` from the Worker; it is Node-only. |
-| Preview deploy fails on bindings/secrets | Preview build | Configure Preview settings with `OAUTH_KV` and `MCP_SERVER_URL`, or disable previews. |
+| Preview deploy fails on bindings/secrets | Preview build | Configure Preview settings with `OAUTH_KV`, `MCP_SERVER_URL`, and `CONSENT_HMAC_SECRET`, or disable previews. |
 | Tests fail after schema change | Local | Run `npm run check`; update `tests/tools.test.ts` expectations if the contract changed intentionally. |
