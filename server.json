@@ -1,0 +1,23 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "io.github.rambalakrishnan/stitch-physics-mcp",
+  "title": "Stitch Physics",
+  "description": "Deterministic crochet math, row-math verification, SVG charts, and yarn substitution.",
+  "websiteUrl": "https://github.com/rambalakrishnan/stitch-physics-mcp",
+  "repository": {
+    "url": "https://github.com/rambalakrishnan/stitch-physics-mcp",
+    "source": "github"
+  },
+  "version": "1.0.0",
+  "packages": [
+    {
+      "registryType": "npm",
+      "registryBaseUrl": "https://registry.npmjs.org",
+      "identifier": "stitch-physics-mcp",
+      "version": "1.0.0",
+      "transport": {
+        "type": "stdio"
+      }
+    }
+  ]
+}

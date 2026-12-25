@@ -1,3 +1,4 @@
+#!/usr/bin/env node
 import { StdioServerTransport } from "@modelcontextprotocol/server/stdio";
 import { formatUnknownError } from "./core/result.js";
 import { createStitchPhysicsMcpServer } from "./server.js";
