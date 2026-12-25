@@ -251,7 +251,7 @@ curl -s -H "$AUTH" "$API/accounts/$ACCOUNT_ID/builds/builds?version_ids=$VERSION
   | jq '.result.builds'
 ```
 
-A deployment entry's `source` is `workers_builds` when it came from the GitHub integration (the initial dashboard template used `dash_template`). `annotations` often include the triggering commit/message.
+A Workers Builds deploy shows up as a `wrangler`-sourced deployment (the initial dashboard template deployment used `dash_template`). The reliable way to tie the live version to the triggering commit and build is the `GET /builds/builds?version_ids=...` lookup above; each build record carries `build_trigger_metadata.commit_hash` and `commit_message`.
 
 ### 6.5 Live endpoint checks
 
@@ -324,7 +324,7 @@ Notes:
 - **DCR is enabled at `/oauth/register`** because Gemini currently requires a `registration_endpoint` in the discovery JSON even when CIMD is supported. DCR clients expire after 90 days (default) and renew while in use.
 - **CIMD** lets modern clients use an HTTPS URL with a path as `client_id`; the provider fetches and validates the document (5 KB / 10 s limit, HTTPS or loopback redirect URIs, exact redirect matching, cached in KV for resilience).
 - **Redirect URIs** must be HTTPS or loopback HTTP. Gemini's redirect URIs under `https://oauth-redirect.googleusercontent.com/r/*` (and the sandbox/test `/r/*` and `/a/*` variants) are accepted once registered by DCR.
-- **Refresh tokens rotate on use**; the previous token stays valid until its replacement is first used, so a client that loses a refresh response can retry.
+-- **Refresh tokens rotate on use** (the response always includes a new `refresh_token`). The previous token stays valid until its replacement is first used, and a client that keeps presenting the same original refresh token is accepted while the grant is alive; clients should still store the newest token. The grant itself has a 30-day lifetime with a 30-day sliding idle window (`refreshTokenIdleTTL`).
 - **Tokens are resource-bound**: the `resource` value in the authorization and token requests must resolve to `MCP_SERVER_URL`; tokens for other resources are rejected.
 
 ### 7.3 Consent page and identity model
@@ -370,6 +370,7 @@ Common Gemini-specific failures:
 | `invalid_redirect_uri` | Client's `redirect_uri` does not exactly match its DCR-registered list (loopback port rules apply; remote http is never accepted). |
 | 401 on every `/mcp` call after linking | `MCP_SERVER_URL` does not exactly match the URL Gemini calls (host/path/trailing slash matter), or the token was issued for another resource. |
 | Consent page loops locally | Secure `__Host-` cookie rejected over plain http; use https or a client that handles it. |
+| Token refresh fails after a while with `invalid_grant` | The grant expired (30-day lifetime) or its idle window elapsed; the client must re-run the authorization flow. |
 
 ### 7.5 Revocation and cleanup
 
