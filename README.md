@@ -141,9 +141,9 @@ The **Deploy to Cloudflare** flow uses the repository connected to the `stitch-p
 High-level requirements:
 
 1. **KV namespace**: create a KV namespace and put its ID in `wrangler.jsonc` → `kv_namespaces[0].id` (binding `OAUTH_KV`).
-2. **Required secret**: set `MCP_SERVER_URL` on the Worker to the exact public URL clients call, e.g. `https://<your-worker>.<your-subdomain>.workers.dev/mcp`. The repo only commits the secret *name* (`secrets.required` in `wrangler.jsonc`); the value lives in Cloudflare.
+2. **Required secret**: set `MCP_SERVER_URL` on the Worker to the exact public URL clients call, e.g. `https://<your-domain>/mcp`. The repo only commits the secret *name* (`secrets.required` in `wrangler.jsonc`); the value lives in Cloudflare. The Worker also derives its allowed `Host` and browser `Origin` hostnames from this URL.
 3. **Worker name**: the Cloudflare Worker name must equal `name` in `wrangler.jsonc` (`stitch-physics-mcp`), and the Workers Builds production branch must be `main`.
-4. **Public route**: enable the Worker's `workers.dev` route (or point a custom domain at it and update `allowedHostnames`/`allowedOriginHostnames` in the Worker options).
+4. **Public hostname**: attach a Cloudflare Custom Domain to the Worker (`PUT /accounts/{account_id}/workers/domains`, or the dashboard). Cloudflare creates the DNS record and TLS certificate automatically. A Worker Route alone does not create DNS. `wrangler.jsonc` sets `workers_dev: false`; if you prefer the `workers.dev` endpoint instead, enable it in Cloudflare and flip that flag.
 5. **Push** to `main`. Watch build status and logs with the Workers Builds API (see [`docs/DEPLOYMENT.md`](docs/DEPLOYMENT.md#verify-a-deployment-with-the-cloudflare-api)).
 
 Full step-by-step instructions, API commands, permission requirements, Gemini Apps wiring, and troubleshooting: [`docs/DEPLOYMENT.md`](docs/DEPLOYMENT.md).
@@ -152,7 +152,7 @@ Full step-by-step instructions, API commands, permission requirements, Gemini Ap
 
 | Name | Kind | Where | Required | Purpose |
 | --- | --- | --- | --- | --- |
-| `MCP_SERVER_URL` | Secret | Cloudflare Worker secret (or `.dev.vars` locally) | Yes | Canonical public URL of the MCP endpoint (for example `https://<host>/mcp`). Every OAuth grant and access token is bound to this exact audience. |
+| `MCP_SERVER_URL` | Secret | Cloudflare Worker secret (or `.dev.vars` locally) | Yes | Canonical public URL of the MCP endpoint (for example `https://<your-domain>/mcp`). Every OAuth grant and access token is bound to this exact audience; the Worker also derives the allowed `Host`/`Origin` hostname from it. |
 | `OAUTH_KV` | KV namespace binding | `wrangler.jsonc` | Yes | Stores OAuth clients, codes, grants, and hashed tokens. |
 | `MCP_BEARER_TOKEN` | Env var | Local Node HTTP process only | No | If non-empty, `/mcp` requires `Authorization: Bearer <value>`. |
 | `PORT` | Env var | Local Node HTTP process only | No | Listen port, default `8787`. |

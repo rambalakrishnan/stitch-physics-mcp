@@ -6,7 +6,8 @@
   "compatibility_date": "2026-12-25",
   // Required by workers-oauth-provider for Client ID Metadata Document fetches.
   "compatibility_flags": ["global_fetch_strictly_public"],
-  "workers_dev": true,
+  // Served via a Cloudflare Custom Domain; keep workers.dev off across deploys.
+  "workers_dev": false,
   "observability": {
     "enabled": true
   },

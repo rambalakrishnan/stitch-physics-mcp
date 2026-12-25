@@ -23,6 +23,8 @@ function escapeHtml(value: string): string {
     .replaceAll("'", "&#39;");
 }
 
+const LOOPBACK_HOSTNAMES: ReadonlyArray<string> = ["localhost", "127.0.0.1", "[::1]", "::1"];
+
 function textResponse(message: string, status: number): Response {
   return new Response(message, {
     status,
@@ -169,14 +171,28 @@ function handleDefault(request: Request, env: Env): Response | Promise<Response>
   return textResponse("Not Found", 404);
 }
 
-const mcpHandler = createMcpHandler(createStitchPhysicsMcpServer);
-
 const resourceUrl = env.MCP_SERVER_URL.trim();
 if (resourceUrl.length === 0) {
   throw new Error(
     "MCP_SERVER_URL secret is required: set it to the exact public /mcp URL for this Worker.",
   );
 }
+
+const resource = new URL(resourceUrl);
+const loopback = LOOPBACK_HOSTNAMES.includes(resource.hostname);
+if (resource.protocol !== "https:" && !loopback) {
+  throw new Error("MCP_SERVER_URL must use https (http is allowed only on loopback hosts).");
+}
+
+const mcpHandler = createMcpHandler(
+  createStitchPhysicsMcpServer,
+  loopback
+    ? {}
+    : {
+        allowedHostnames: [resource.hostname],
+        allowedOriginHostnames: [resource.hostname],
+      },
+);
 
 const provider = new OAuthProvider<Env>({
   apiRoute: "/mcp",
@@ -199,7 +215,7 @@ const provider = new OAuthProvider<Env>({
   refreshTokenIdleTTL: REFRESH_TOKEN_IDLE_TTL_SECONDS,
   resourceMetadata: {
     resource: resourceUrl,
-    authorization_servers: [new URL(resourceUrl).origin],
+    authorization_servers: [resource.origin],
     resource_name: "Stitch Physics MCP",
     bearer_methods_supported: ["header"],
   },

@@ -18,10 +18,10 @@ Nothing in this repository contains account IDs, subdomains, email addresses, li
 
 | Permission (dashboard group) | API scope | Needed for |
 | --- | --- | --- |
-| Workers Scripts: Edit | `workers-scripts.write` | Reading deployments/versions, setting Worker secrets, toggling the `workers.dev` route. |
+| Workers Scripts: Edit | `workers-scripts.write` | Reading deployments/versions, setting Worker secrets, attaching Custom Domains, toggling the `workers.dev` route. |
 | Workers KV Storage: Edit | `workers-kv-storage.write` | Creating/inspecting the `OAUTH_KV` namespace. |
 | Workers Builds Configuration: Read (or Edit) | `workers-ci.read` (or `workers-ci.write`) | Reading build configuration, build history, and build logs. |
-| Workers Routes: Edit | `workers-routes.write` | Optional custom domains / routes. |
+| Workers Routes: Edit | `workers-routes.write` | Attaching Custom Domains and zone routes. |
 | Account Settings: Read, User Details: Read | — | Token and account introspection. |
 
 Important Workers Builds API caveat: the Builds API **requires a user-owned API token** (an OAuth user session or a token created under *My Profile → API Tokens*). Account-owned tokens are rejected. Workers Builds endpoints accept a user-owned token carrying **Workers CI Read / Write** (`workers-ci.read` / `workers-ci.write`); some read endpoints also accept **Workers Metadata Read-Only** (`workers-scripts.metadata_read`).
@@ -101,12 +101,13 @@ Key facts and quirks:
 - **Dependencies are installed automatically** during Workers Builds. `package.json` pins `packageManager` to an exact npm version so the lockfile stays in sync with the build image. Do not add an `engines.npm` pin expecting it to change npm; only `packageManager` does.
 - **`secrets.required` is validated by `wrangler deploy`.** If `MCP_SERVER_URL` is not set on the Worker before the build deploys, the build fails with a missing-secret error. Set the secret first.
 - **Secrets persist across code deploys.** The Worker secret `MCP_SERVER_URL` is not in `wrangler.jsonc`; it lives in Cloudflare and is read as `env.MCP_SERVER_URL`.
+- **Hostname configuration lives in Cloudflare.** `wrangler.jsonc` sets `workers_dev: false`, so `npx wrangler deploy` does not re-enable the `workers.dev` route. Production traffic reaches a Cloudflare **Custom Domain** attached to the Worker (`PUT /accounts/{account_id}/workers/domains`); a Worker Route alone requires an existing proxied DNS record. `MCP_SERVER_URL` must match the public URL clients call, and the MCP handler derives its allowed `Host` and browser `Origin` hostnames from that URL.
 - **No Durable Objects, D1, or SQL.** All four tools are pure and stateless. The MCP handler builds a fresh `McpServer` for every request using `createMcpHandler` from `agents/mcp/server`; it serves MCP 2026-07-28 and 2025-era stateless clients. `McpAgent` is deprecated and not used. The only storage is the OAuth provider's KV namespace.
 - **`node:http` does not exist on Workers.** `src/http.ts` is Node-only. The Worker entry (`src/worker.ts`) uses the Workers `fetch` request/response model and the `agents/mcp/server` handler. `node:async_hooks` (used by the Agents handler for auth context) is available because compatibility dates on or after `2026-08-04` enable Node.js compatibility by default; do not add redundant `nodejs_compat` flags to new configs.
 - **`global_fetch_strictly_public` is required** because `clientIdMetadataDocumentEnabled: true` causes the OAuth provider to fetch client-supplied HTTPS metadata URLs (CIMD). The flag stops those fetches from using same-zone origin routing (SSRF protection). Without it, CIMD is silently not advertised.
 - **Build logs are retained for 90 days**; build timeout is 20 minutes. Failed builds can be retried from the dashboard.
 - **Previews**: pushes to non-production branches run `npx wrangler preview` by default. Previews use separate Preview settings for bindings/secrets; configure `OAUTH_KV` and `MCP_SERVER_URL` for Previews if you rely on them.
-- **The KV namespace ID is the one opaque resource id committed in `wrangler.jsonc`.** Wrangler has no environment-variable interpolation for binding IDs. The ID is not a credential and cannot access data without a token, but it is account-specific. Everything sensitive or identifying (public URL, account ID, subdomain, email) stays out of the repo.
+- **The KV namespace ID is the one opaque resource id committed in `wrangler.jsonc`.** Wrangler has no environment-variable interpolation for binding IDs. The ID is not a credential and cannot access data without a token, but it is account-specific. Everything sensitive or identifying (public URL, custom domain, account ID, subdomain, email) stays out of the repo.
 
 ## 4. One-time Cloudflare setup
 
@@ -141,29 +142,44 @@ The `OAUTH_KV` binding stores OAuth clients, authorization codes, grants, refres
 
 ### 4.2 Required Worker secret: `MCP_SERVER_URL`
 
-Set the exact canonical URL clients use for the MCP endpoint (include the `/mcp` path). For the default `workers.dev` route of a Worker named `stitch-physics-mcp`:
+Set the exact canonical URL clients use for the MCP endpoint (include the `/mcp` path). For a Custom Domain attached to the Worker, that is:
 
 ```text
-https://stitch-physics-mcp.<your-subdomain>.workers.dev/mcp
+https://<your-domain>/mcp
 ```
 
 Set it without putting it in the repo:
 
 ```sh
 curl -s -X PUT -H "$AUTH" -H "Content-Type: application/json" \
-  --data '{"name":"MCP_SERVER_URL","text":"https://stitch-physics-mcp.<your-subdomain>.workers.dev/mcp","type":"secret_text"}' \
+  --data '{"name":"MCP_SERVER_URL","text":"https://<your-domain>/mcp","type":"secret_text"}' \
   "$API/accounts/$ACCOUNT_ID/workers/scripts/stitch-physics-mcp/secrets" | jq '{success, result}'
 ```
 
 The URL must be canonical: lowercase scheme and host, `https` in production, no fragment, no userinfo, no default port. In local development `http://localhost:8787/mcp` is allowed.
 
+The MCP handler derives its allowed `Host` and browser `Origin` hostnames from this URL (loopback URLs keep the SDK localhost defaults). If you attach a different hostname later, update this secret at the same time; OAuth tokens are audience-bound to `MCP_SERVER_URL`.
+
 Why this is a secret and not a plain `vars` entry: the repository is public and the Worker hostname is deployment-specific. `secrets.required: ["MCP_SERVER_URL"]` in `wrangler.jsonc` makes Wrangler fail the deploy when the runtime value is missing. The same pattern works for any future non-sensitive deployment detail you prefer to keep out of git.
 
 To change it later, repeat the `PUT` and redeploy (or changing the secret creates a new version). Changing the URL changes the OAuth token audience; existing clients must re-authorize against the new resource URL.
 
-### 4.3 Public route (`workers.dev` or custom domain)
+### 4.3 Public hostname: Custom Domain or `workers.dev`
 
-Enable the `workers.dev` route for the Worker:
+A Worker **Route** only forwards traffic for a hostname that already resolves through a proxied DNS record. A Route alone does not create DNS; without a DNS record the hostname returns NXDOMAIN (`Status: 3`). Use a Cloudflare **Custom Domain** when the Worker is the origin: Cloudflare creates the proxied DNS record and TLS certificate and routes every path to the Worker.
+
+Attach a Custom Domain (requires Workers Scripts Edit/Workers Admin and Workers Routes Write for the zone):
+
+```sh
+curl -s -X PUT -H "$AUTH" -H "Content-Type: application/json" \
+  --data '{"hostname":"<your-domain>","service":"stitch-physics-mcp","zone_id":"<zone id>"}' \
+  "$API/accounts/$ACCOUNT_ID/workers/domains" | jq '.result | {id, hostname, service, cert_id}'
+```
+
+- The endpoint is `PUT /accounts/{account_id}/workers/domains` (Attach Worker Domain). `POST` on that path returns `10405 Method not allowed for this authentication scheme`.
+- Cloudflare creates the DNS record automatically. Verify DNS resolves, then allow a moment for certificate provisioning before expecting HTTPS to complete.
+- Update `MCP_SERVER_URL` to `https://<your-domain>/mcp` when the hostname changes. If the public hostname and `MCP_SERVER_URL` disagree, discovery advertises the wrong `resource` and `/mcp` returns `401` after linking.
+- Keep `workers_dev: false` in `wrangler.jsonc` so builds do not re-enable the `workers.dev` route. If you do want `workers.dev` instead of a Custom Domain, enable it in Cloudflare and set `workers_dev: true`:
 
 ```sh
 curl -s -X POST -H "$AUTH" -H "Content-Type: application/json" \
@@ -171,9 +187,9 @@ curl -s -X POST -H "$AUTH" -H "Content-Type: application/json" \
   "$API/accounts/$ACCOUNT_ID/workers/scripts/stitch-physics-mcp/subdomain" | jq '.result'
 ```
 
-If the route is disabled, requests to `*.workers.dev` fail with a 404 (Cloudflare error 1042) even though the Worker exists.
+A disabled `workers.dev` route returns `404` with Cloudflare error `1042` even though the Worker exists.
 
-The Workers `createMcpHandler` wrapper validates `Host` (and browser `Origin`) against localhost and the endpoint's `workers.dev` hostname by default. For a custom domain, pass `allowedHostnames` and `allowedOriginHostnames` to `createMcpHandler` in `src/worker.ts`, add the route/domain in Cloudflare (Workers Routes: Edit), and update the `MCP_SERVER_URL` secret to match. Browser clients still need a valid Origin; non-browser MCP clients send no Origin and remain valid.
+The `createMcpHandler` wrapper derives `allowedHostnames` and `allowedOriginHostnames` from `MCP_SERVER_URL` for non-loopback hosts, so a Custom Domain works without hardcoding the hostname in the repo. Browser clients must send an `Origin` matching that hostname; non-browser MCP clients send no `Origin` and remain valid. Loopback URLs keep the SDK's localhost validation defaults.
 
 ### 4.4 GitHub → Workers Builds linkage
 
@@ -256,7 +272,7 @@ A Workers Builds deploy shows up as a `wrangler`-sourced deployment (the initial
 ### 6.5 Live endpoint checks
 
 ```sh
-MCP_URL="https://stitch-physics-mcp.<your-subdomain>.workers.dev"
+MCP_URL="https://<your-domain>"
 
 curl -s "$MCP_URL/health" | jq
 # {"status":"ok","service":"stitch-physics-mcp"}
@@ -270,6 +286,8 @@ curl -si -X POST "$MCP_URL/mcp" \
 
 curl -s "$MCP_URL/.well-known/oauth-authorization-server" | jq
 curl -s "$MCP_URL/.well-known/oauth-protected-resource/mcp" | jq
+curl -s "$MCP_URL/.well-known/oauth-protected-resource/mcp" \
+  | jq -e --arg resource "$MCP_URL/mcp" '.resource == $resource'
 ```
 
 ## 7. OAuth and Gemini Apps
@@ -284,6 +302,7 @@ This repository uses one Worker with the combined `OAuthProvider` from `@cloudfl
 - Configuration:
   - `resourceMetadata.resource = env.MCP_SERVER_URL` (exact canonical `/mcp` URL; becomes every token's audience).
   - `resourceMetadata.authorization_servers = [new URL(env.MCP_SERVER_URL).origin]`.
+  - The MCP handler derives `allowedHostnames` and `allowedOriginHostnames` from the `MCP_SERVER_URL` hostname (loopback keeps localhost defaults).
   - `authorization_endpoint = /authorize`, `token_endpoint = /oauth/token`, `registration_endpoint = /oauth/register`, `revocation_endpoint = /oauth/token` (RFC 7009).
   - `scopesSupported: ["mcp:read"]`, `requiredScopes: ["mcp:read"]`.
   - `clientIdMetadataDocumentEnabled: true` (requires `global_fetch_strictly_public`).
@@ -406,7 +425,9 @@ Use the local Worker (`npm run dev`, `MCP_SERVER_URL=http://localhost:8787/mcp`)
 | Deploy fails: required secret missing | Workers Builds log | `secrets.required` validation failed; set `MCP_SERVER_URL` before pushing. |
 | Build fails: `The name in your Wrangler configuration file ... must match` | Workers Builds log | Keep `name` in `wrangler.jsonc` equal to the dashboard Worker name. |
 | Build fails: `Missing entry-point` | Workers Builds log | Ensure `main` is `src/worker.ts` and the repo root is `/`. |
-| `404` / Cloudflare error `1042` on `*.workers.dev` | Live URL | Enable the Worker's `workers.dev` route (`POST .../subdomain` with `enabled:true`). |
+| `404` / Cloudflare error `1042` on `*.workers.dev` | Live URL | The `workers.dev` route is disabled (or `workers_dev: false` in `wrangler.jsonc`). Use the configured Custom Domain, or enable the route (`POST .../subdomain` with `{"enabled":true}`) and flip `workers_dev`. |
+| `NXDOMAIN` / hostname does not resolve | Custom domain | Only a Worker Route was created; attach a Cloudflare Custom Domain (`PUT /accounts/{id}/workers/domains`) or add a proxied DNS record for the route. |
+| `403` from `/mcp` on the custom domain | Host/Origin validation | `MCP_SERVER_URL` does not match the public hostname; set the secret to `https://<your-domain>/mcp` and redeploy. |
 | `401` on `/builds/*` even with Workers Scripts Edit | CF API | Builds endpoints require Workers CI Read/Write and a user-owned token. |
 | `401` on KV endpoints | CF API | Add Workers KV Storage Edit/Read; or create the namespace in the dashboard and paste its ID. |
 | `Invalid redirect URI` with Gemini | `/authorize` | Confirm DCR registered Gemini's exact redirect URI; HTTPS only for non-loopback. |
