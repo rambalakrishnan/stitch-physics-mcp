@@ -5,4 +5,4 @@ MCP_SERVER_URL="http://localhost:8787/mcp"
 
 # At least 32 characters. HMAC-SHA-256 key for the hidden CSRF token on /authorize.
 # Generate with: openssl rand -base64 32
-CONSENT_HMAC_SECRET="replace-with-a-random-secret-of-at-least-32-characters"
+AUTH_SECRET="replace-with-a-random-secret-of-at-least-32-characters"

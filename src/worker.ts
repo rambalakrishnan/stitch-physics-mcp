@@ -6,7 +6,9 @@ import {
 import type { AuthRequest, ConsentDescription } from "@cloudflare/workers-oauth-provider";
 import { createMcpHandler } from "agents/mcp/server";
 import { env } from "cloudflare:workers";
+import { clientRedirect } from "./client-redirect.js";
 import { signConsentToken, verifyConsentToken } from "./consent-csrf.js";
+import { escapeHtml } from "./html.js";
 import { createStitchPhysicsMcpServer } from "./server.js";
 
 const SERVICE_NAME = "stitch-physics-mcp";
@@ -14,15 +16,6 @@ const REQUIRED_SCOPE = "mcp:read";
 const SUPPORTED_SCOPES: ReadonlyArray<string> = [REQUIRED_SCOPE];
 const PUBLIC_USER_ID = "public";
 const REFRESH_TOKEN_IDLE_TTL_SECONDS = 60 * 60 * 24 * 30;
-
-function escapeHtml(value: string): string {
-  return value
-    .replaceAll("&", "&amp;")
-    .replaceAll("<", "&lt;")
-    .replaceAll(">", "&gt;")
-    .replaceAll('"', "&quot;")
-    .replaceAll("'", "&#39;");
-}
 
 const LOOPBACK_HOSTNAMES: ReadonlyArray<string> = ["localhost", "127.0.0.1", "[::1]", "::1"];
 
@@ -122,7 +115,7 @@ async function handleAuthorize(request: Request, env: Env): Promise<Response> {
     if (request.method === "GET") {
       const authRequest = await helpers.parseAuthRequest(request);
       const details = await helpers.describeConsent(authRequest);
-      const csrf = await signConsentToken(authRequest, env.CONSENT_HMAC_SECRET);
+      const csrf = await signConsentToken(authRequest, env.AUTH_SECRET);
       // Browsers enforce form-action on the 302 that follows the form POST.
       // Allow 'self' for the POST target and the validated client redirect origin.
       const redirectOrigin = new URL(authRequest.redirectUri).origin;
@@ -146,7 +139,7 @@ async function handleAuthorize(request: Request, env: Env): Promise<Response> {
       if (decision !== "approve" && decision !== "deny") {
         return textResponse("Missing authorization decision.", 400);
       }
-      const authRequest = await verifyConsentToken(csrf, env.CONSENT_HMAC_SECRET);
+      const authRequest = await verifyConsentToken(csrf, env.AUTH_SECRET);
       if (authRequest === null) {
         return textResponse(
           "This authorization expired or is invalid. Start again from the app.",
@@ -154,13 +147,7 @@ async function handleAuthorize(request: Request, env: Env): Promise<Response> {
         );
       }
       if (decision === "deny") {
-        return new Response(null, {
-          status: 302,
-          headers: {
-            Location: accessDeniedRedirect(authRequest),
-            "Cache-Control": "no-store",
-          },
-        });
+        return clientRedirect(accessDeniedRedirect(authRequest));
       }
       const { redirectTo } = await helpers.completeAuthorization({
         request: authRequest,
@@ -169,17 +156,14 @@ async function handleAuthorize(request: Request, env: Env): Promise<Response> {
         scope: authRequest.scope,
         props: { userId: PUBLIC_USER_ID },
       });
-      return new Response(null, {
-        status: 302,
-        headers: { Location: redirectTo, "Cache-Control": "no-store" },
-      });
+      return clientRedirect(redirectTo);
     }
 
     return new Response(null, { status: 405, headers: { Allow: "GET, HEAD, POST" } });
   } catch (error: unknown) {
     if (error instanceof AuthorizationError) {
       if (error.redirectTo !== undefined) {
-        return Response.redirect(error.redirectTo, 302);
+        return clientRedirect(error.redirectTo);
       }
       return textResponse(escapeHtml(error.description), 400);
     }
@@ -218,12 +202,9 @@ if (resourceUrl.length === 0) {
   );
 }
 
-if (
-  typeof env.CONSENT_HMAC_SECRET !== "string" ||
-  env.CONSENT_HMAC_SECRET.length < 32
-) {
+if (typeof env.AUTH_SECRET !== "string" || env.AUTH_SECRET.length < 32) {
   throw new Error(
-    "CONSENT_HMAC_SECRET secret is required and must be at least 32 characters to sign consent forms.",
+    "AUTH_SECRET secret is required and must be at least 32 characters to sign consent forms.",
   );
 }
 

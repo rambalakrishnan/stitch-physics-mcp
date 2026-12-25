@@ -62,13 +62,13 @@ MCP_BEARER_TOKEN="dev-secret" PORT=8787 npm run start:http
 cp .dev.vars.example .dev.vars
 # .dev.vars is gitignored and must contain:
 # MCP_SERVER_URL="http://localhost:8787/mcp"
-# CONSENT_HMAC_SECRET="<at least 32 characters>"
+# AUTH_SECRET="<at least 32 characters>"
 npm run dev
 ```
 
 `wrangler dev` runs the Worker in the same `workerd` runtime used in production. The library accepts plain `http` only on loopback hosts for local development.
 
-Consent does not use cookies: `/authorize` embeds an HMAC-signed hidden `csrf` token (10-minute TTL) in the form, so it works in every browser over plain loopback HTTP and in cross-origin OAuth popups where third-party cookies are blocked. Both `MCP_SERVER_URL` and `CONSENT_HMAC_SECRET` must be present in `.dev.vars`.
+Consent does not use cookies: `/authorize` embeds an HMAC-signed hidden `csrf` token (10-minute TTL, `AUTH_SECRET`) in the form, so it works in every browser over plain loopback HTTP and in cross-origin OAuth popups where third-party cookies are blocked. Both `MCP_SERVER_URL` and `AUTH_SECRET` must be present in `.dev.vars`.
 
 ## 3. How the Cloudflare deployment works
 
@@ -161,18 +161,18 @@ The URL must be canonical: lowercase scheme and host, `https` in production, no 
 
 The MCP handler derives its allowed `Host` and browser `Origin` hostnames from this URL (loopback URLs keep the SDK localhost defaults). If you attach a different hostname later, update this secret at the same time; OAuth tokens are audience-bound to `MCP_SERVER_URL`.
 
-Why this is a secret and not a plain `vars` entry: the repository is public and the Worker hostname is deployment-specific. `secrets.required: ["MCP_SERVER_URL"]` in `wrangler.jsonc` makes Wrangler fail the deploy when the runtime value is missing. The same pattern works for any future non-sensitive deployment detail you prefer to keep out of git.
+Why this is a secret and not a plain `vars` entry: the repository is public and the Worker hostname is deployment-specific. `secrets.required: ["MCP_SERVER_URL", "AUTH_SECRET"]` in `wrangler.jsonc` makes Wrangler fail the deploy when a required runtime value is missing. The same pattern works for any future non-sensitive deployment detail you prefer to keep out of git.
 
 To change it later, repeat the `PUT` and redeploy (or changing the secret creates a new version). Changing the URL changes the OAuth token audience; existing clients must re-authorize against the new resource URL.
 
-### 4.3 Required Worker secret: `CONSENT_HMAC_SECRET`
+### 4.3 Required Worker secret: `AUTH_SECRET`
 
-A random string of at least 32 characters that HMAC-SHA-256-signs the hidden CSRF token on `/authorize` consent forms (10-minute TTL). The Worker fails at startup if it is missing or shorter than 32 characters. `wrangler.jsonc` declares both required secrets: `secrets.required: ["MCP_SERVER_URL", "CONSENT_HMAC_SECRET"]`.
+A random string of at least 32 characters that HMAC-SHA-256-signs the hidden CSRF token on `/authorize` consent forms (10-minute TTL). The Worker fails at startup if it is missing or shorter than 32 characters. `wrangler.jsonc` declares both required secrets: `secrets.required: ["MCP_SERVER_URL", "AUTH_SECRET"]`.
 
 ```sh
 SECRET=$(openssl rand -base64 32)
 curl -s -X PUT -H "$AUTH" -H "Content-Type: application/json" \
-  --data "$(jq -nc --arg text "$SECRET" '{name:"CONSENT_HMAC_SECRET", text:$text, type:"secret_text"}')" \
+  --data "$(jq -nc --arg text "$SECRET" '{name:"AUTH_SECRET", text:$text, type:"secret_text"}')" \
   "$API/accounts/$ACCOUNT_ID/workers/scripts/stitch-physics-mcp/secrets" | jq '{success, result}'
 ```
 
@@ -317,7 +317,8 @@ This repository uses one Worker with the combined `OAuthProvider` from `@cloudfl
   - `resourceMetadata.resource = env.MCP_SERVER_URL` (exact canonical `/mcp` URL; becomes every token's audience).
   - `resourceMetadata.authorization_servers = [new URL(env.MCP_SERVER_URL).origin]`.
   - The MCP handler derives `allowedHostnames` and `allowedOriginHostnames` from the `MCP_SERVER_URL` hostname (loopback keeps localhost defaults).
-  - `/authorize` CSRF tokens are HMAC-SHA-256-signed with `CONSENT_HMAC_SECRET` and carry a 10-minute timestamp; no consent cookie or KV transaction is used.
+  - `/authorize` CSRF tokens are HMAC-SHA-256-signed with `AUTH_SECRET` and carry a 10-minute timestamp; no consent cookie or KV transaction is used.
+  - Google OAuth relay redirect URIs get a `200` meta-refresh interstitial on `POST /authorize`; other clients get `302`.
   - `authorization_endpoint = /authorize`, `token_endpoint = /oauth/token`, `registration_endpoint = /oauth/register`, `revocation_endpoint = /oauth/token` (RFC 7009).
   - `scopesSupported: ["mcp:read"]`, `requiredScopes: ["mcp:read"]`.
   - `clientIdMetadataDocumentEnabled: true` (requires `global_fetch_strictly_public`).
@@ -363,19 +364,21 @@ Notes:
 
 ### 7.3 Consent page and identity model
 
-`GET /authorize` calls `parseAuthRequest()` (validates client, exact redirect URI, response type, resource, PKCE) and `describeConsent()`. It then builds a **stateless CSRF token** implemented in `src/consent-csrf.ts`: `base64url(JSON { request, issuedAt }) + "." + base64url(HMAC-SHA-256(payload, CONSENT_HMAC_SECRET))` with a 10-minute TTL, rendered as `<input type="hidden" name="csrf">`. No cookie is set and nothing is written to KV. The page:
+`GET /authorize` calls `parseAuthRequest()` (validates client, exact redirect URI, response type, resource, PKCE) and `describeConsent()`. It then builds a **stateless CSRF token** implemented in `src/consent-csrf.ts`: `base64url(JSON { request, issuedAt }) + "." + base64url(HMAC-SHA-256(payload, AUTH_SECRET))` with a 10-minute TTL, rendered as `<input type="hidden" name="csrf">`. No cookie is set and nothing is written to KV. The page:
 
 - escapes every client-supplied value (`clientName`, `clientDomain`, redirect host, scopes);
 - displays the client name, a warning that registration names are self-asserted unless a verified CIMD domain is present, the redirect hostname, a stronger warning for loopback redirects, and the `mcp:read` scope;
 - binds the form to the exact validated authorization request (`client_id`, `redirect_uri`, `response_type`, `scope`, `state`, PKCE challenge/method, `resource`, `issuer`) plus a timestamp; tampering any field breaks the HMAC, and posts after 10 minutes are rejected;
 - sends no `Set-Cookie`, so cross-origin OAuth popups/iframes work even when the browser blocks third-party cookies (the library's cookie-bound `beginConsent()` / `approveConsent()` helpers are not used);
 - forbids framing (`Content-Security-Policy` with `frame-ancestors 'none'` and `X-Frame-Options: DENY`) and sends `Referrer-Policy: no-referrer`; a cross-site page cannot read the token or submit a valid form;
-- has a strict CSP (`default-src 'none'; style-src 'unsafe-inline'; form-action 'self' <validated client redirect origin>; base-uri 'none'; frame-ancestors 'none'`). The redirect origin is taken from the validated `redirectUri`; browsers enforce `form-action` on the 302 response that follows the form POST, so a bare `form-action 'self'` makes Chrome block the redirect back to the client and leave the consent page on screen.
+- has a strict CSP (`default-src 'none'; style-src 'unsafe-inline'; form-action 'self' <validated client redirect origin>; base-uri 'none'; frame-ancestors 'none'`). The redirect origin is taken from the validated `redirectUri`.
+
+**Why Google's OAuth relay gets an interstitial instead of a 302:** Chromium and Edge enforce `form-action` on every hop of a form submission's redirect chain. Gemini's redirect URI is Google's relay (`https://oauth-redirect.googleusercontent.com/r/...`), and the relay answers with a *second* redirect to another Google origin. A direct `302` from the consent POST is therefore blocked at the second hop (DevTools shows a CSP `form-action` violation; the server log shows the POST answered `302` and `/oauth/token` is never called). `src/client-redirect.ts` detects the relay hosts (`oauth-redirect.googleusercontent.com`, `-sandbox`, `-test`), returns `200` with a `Cache-Control: no-store` page that continues via `<meta http-equiv="refresh" content="0;url=...">` plus a fallback `<a>` link, and uses a plain `302` for every other client. The meta refresh is a normal navigation, not a form submission, so `form-action` no longer applies to the relay's next hop. Deny redirects and `AuthorizationError` redirects go through the same helper.
 
 `POST /authorize` accepts `csrf` and `decision=approve|deny`. It verifies the HMAC and timestamp (allowing 60 seconds of future clock skew), recovers the original `AuthRequest`, then:
 
-- **deny** returns a `302` to the client redirect URI with `error=access_denied`, the client's `state`, and `iss` (RFC 9207);
-- **approve** calls `completeAuthorization()` directly with fixed `userId: "public"`, the requested scope list, and `props: { userId: "public" }` (encrypted at rest; available to tools via `getMcpAuthContext()` if ever needed).
+- **deny** returns a `302` to the client redirect URI with `error=access_denied`, the client's `state`, and `iss` (RFC 9207), or the `200` meta-refresh interstitial for Google relay URIs;
+- **approve** calls `completeAuthorization()` directly with fixed `userId: "public"`, the requested scope list, and `props: { userId: "public" }` (encrypted at rest; available to tools via `getMcpAuthContext()` if ever needed), then returns the `302` or Google relay interstitial.
 
 Missing, tampered, or expired tokens return `400 This authorization expired or is invalid. Start again from the app.`; a missing token or decision returns a `400 Missing authorization token/decision`.
 
@@ -405,7 +408,8 @@ Common Gemini-specific failures:
 | Authorization opens and immediately errors `invalid_scope` | Client requested a scope not in `scopesSupported`; use only `mcp:read` (advertised in the `401` challenge and protected-resource metadata). |
 | `invalid_redirect_uri` | Client's `redirect_uri` does not exactly match its DCR-registered list (loopback port rules apply; remote http is never accepted). |
 | 401 on every `/mcp` call after linking | `MCP_SERVER_URL` does not exactly match the URL Gemini calls (host/path/trailing slash matter), or the token was issued for another resource. |
-| Consent POST returns 400 "expired or is invalid" | The hidden form token is older than 10 minutes, was tampered with, or `CONSENT_HMAC_SECRET` rotated between GET and POST; restart the consent flow. |
+| Consent POST returns 400 "expired or is invalid" | The hidden form token is older than 10 minutes, was tampered with, or `AUTH_SECRET` rotated between GET and POST; restart the consent flow. |
+| Allow appears to do nothing; logs show `POST /authorize` answered `302`, repeated `GET /authorize` from Gemini, and no `/oauth/token` request | Chromium blocked the Google relay's second redirect hop because the consent page's `form-action` applied to the whole chain. The Worker must return the `200` meta-refresh interstitial for Google relay redirect URIs (`src/client-redirect.ts`), not a direct `302`. |
 | Token refresh fails after a while with `invalid_grant` | The grant expired (30-day lifetime) or its idle window elapsed; the client must re-run the authorization flow. |
 
 ### 7.5 Revocation and cleanup
@@ -422,7 +426,7 @@ Use the local Worker (`npm run dev`, `MCP_SERVER_URL=http://localhost:8787/mcp`)
 1. `POST /oauth/register` with `client_name`, `redirect_uris`, `grant_types: ["authorization_code","refresh_token"]`, `response_types: ["code"]`, `token_endpoint_auth_method: "none"`. Save `client_id`.
 2. Generate a PKCE verifier/challenge (`S256` base64url SHA-256).
 3. `GET /authorize?client_id=...&redirect_uri=http://localhost:9999/cb&response_type=code&state=...&code_challenge=...&code_challenge_method=S256&resource=http://localhost:8787/mcp`. Expect `200` HTML with a hidden `name="csrf"` input and **no `Set-Cookie`** — the consent flow is cookie-free.
-4. Extract the hidden `csrf` value from the HTML. `POST /authorize` with form `csrf=...&decision=approve` and **no cookies**. Expect `302` to the redirect URI with `code`, `state`, `iss`. (On a fresh GET, `decision=deny` returns `302` with `error=access_denied`; tampering `csrf` returns `400`.)
+4. Extract the hidden `csrf` value from the HTML. `POST /authorize` with form `csrf=...&decision=approve` and **no cookies**. For a loopback redirect URI, expect `302` to the redirect URI with `code`, `state`, `iss`. (On a fresh GET, `decision=deny` returns `302` with `error=access_denied`; tampering `csrf` returns `400`.) For a Google relay redirect URI (`https://oauth-redirect.googleusercontent.com/r/user_bound_custom-mcp-test`), expect `200` HTML with `Cache-Control: no-store`, a `<meta http-equiv="refresh">` whose URL is the relay callback with `code`, `state`, `iss`, and a fallback `<a href>` link.
 5. `POST /oauth/token` form-encoded with `grant_type=authorization_code`, `code`, `redirect_uri`, `client_id`, `code_verifier`. Expect `access_token`, `refresh_token`, `expires_in`, `scope`, `resource`.
 6. Call `POST /mcp` with `Authorization: Bearer <access_token>` (MCP JSON-RPC: `initialize`, `notifications/initialized`, `tools/list`, `tools/call`). Expect JSON or SSE depending on request/response mode.
 7. `POST /oauth/token` with `grant_type=refresh_token&refresh_token=...&client_id=...`. Expect a new access token and rotated refresh token.
@@ -439,8 +443,8 @@ Use the local Worker (`npm run dev`, `MCP_SERVER_URL=http://localhost:8787/mcp`)
 | Error | Where | Fix |
 | --- | --- | --- |
 | `MCP_SERVER_URL secret is required` at Worker startup | Worker module init | Set the Worker secret `MCP_SERVER_URL` to the exact public `/mcp` URL, then redeploy/refresh. |
-| `CONSENT_HMAC_SECRET secret is required...` at Worker startup | Worker module init | Set a random Worker secret `CONSENT_HMAC_SECRET` of at least 32 characters, then redeploy/refresh. |
-| Deploy fails: required secret missing | Workers Builds log | `secrets.required` validation failed; set both `MCP_SERVER_URL` and `CONSENT_HMAC_SECRET` before pushing. |
+| `AUTH_SECRET secret is required...` at Worker startup | Worker module init | Set a random Worker secret `AUTH_SECRET` of at least 32 characters, then redeploy/refresh. |
+| Deploy fails: required secret missing | Workers Builds log | `secrets.required` validation failed; set both `MCP_SERVER_URL` and `AUTH_SECRET` before pushing. |
 | Build fails: `The name in your Wrangler configuration file ... must match` | Workers Builds log | Keep `name` in `wrangler.jsonc` equal to the dashboard Worker name. |
 | Build fails: `Missing entry-point` | Workers Builds log | Ensure `main` is `src/worker.ts` and the repo root is `/`. |
 | `404` / Cloudflare error `1042` on `*.workers.dev` | Live URL | The `workers.dev` route is disabled (or `workers_dev: false` in `wrangler.jsonc`). Use the configured Custom Domain, or enable the route (`POST .../subdomain` with `{"enabled":true}`) and flip `workers_dev`. |
@@ -452,8 +456,9 @@ Use the local Worker (`npm run dev`, `MCP_SERVER_URL=http://localhost:8787/mcp`)
 | `invalid_target` | `/authorize` or `/oauth/token` | The `resource` parameter must match `MCP_SERVER_URL` exactly (or be omitted). |
 | `invalid_token` on `/mcp` | Live requests | Token expired/revoked, wrong resource audience (`MCP_SERVER_URL` mismatch), or missing `Authorization: Bearer`. |
 | CIMD clients rejected while DCR works | Metadata | Ensure `compatibility_flags` includes `global_fetch_strictly_public` and `clientIdMetadataDocumentEnabled: true`. |
-| Consent POST returns 400 "expired or is invalid" | `/authorize` | Form token older than 10 minutes, tampered, or `CONSENT_HMAC_SECRET` rotated between GET and POST; restart the app's sign-in flow. |
-| Clicking Allow leaves the same consent page on screen | `/authorize` | Browser blocked the post-form 302 because CSP `form-action` lacks the client redirect origin; ensure `form-action 'self' <redirect origin>` is emitted from the validated `redirectUri`. |
+| Consent POST returns 400 "expired or is invalid" | `/authorize` | Form token older than 10 minutes, tampered, or `AUTH_SECRET` rotated between GET and POST; restart the app's sign-in flow. |
+| Clicking Allow leaves the same consent page on screen for a normal client | `/authorize` | Browser blocked the post-form 302 because CSP `form-action` lacks the client redirect origin; ensure `form-action 'self' <redirect origin>` is emitted from the validated `redirectUri`. |
+| Clicking Allow leaves the consent page / loops for Gemini | `/authorize` | Google's relay redirects again to another Google origin, and Chromium enforces `form-action` on every form-submission redirect hop. Ensure Google relay redirect URIs receive the `200` meta-refresh interstitial from `src/client-redirect.ts` rather than a direct `302`. |
 | `node:http` import error on Workers | Build/bundle | Never import `src/http.ts` from the Worker; it is Node-only. |
-| Preview deploy fails on bindings/secrets | Preview build | Configure Preview settings with `OAUTH_KV`, `MCP_SERVER_URL`, and `CONSENT_HMAC_SECRET`, or disable previews. |
+| Preview deploy fails on bindings/secrets | Preview build | Configure Preview settings with `OAUTH_KV`, `MCP_SERVER_URL`, and `AUTH_SECRET`, or disable previews. |
 | Tests fail after schema change | Local | Run `npm run check`; update `tests/tools.test.ts` expectations if the contract changed intentionally. |
