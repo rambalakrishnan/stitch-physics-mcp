@@ -6,8 +6,10 @@
   "compatibility_date": "2026-12-25",
   // Required by workers-oauth-provider for Client ID Metadata Document fetches.
   "compatibility_flags": ["global_fetch_strictly_public"],
-  // Served via a Cloudflare Custom Domain; keep workers.dev off across deploys.
-  "workers_dev": false,
+  // Top-level defaults power the 1-click Deploy to Cloudflare button:
+  // workers.dev is enabled and Wrangler auto-provisions OAUTH_KV when the binding
+  // has no ID. On an existing Worker, Wrangler inherits the existing binding.
+  "workers_dev": true,
   "observability": {
     "enabled": true
   },
@@ -17,8 +19,26 @@
   },
   "kv_namespaces": [
     {
-      "binding": "OAUTH_KV",
-      "id": "83e24993dd3643bfa36d2560f4bf8091"
+      "binding": "OAUTH_KV"
     }
-  ]
+  ],
+  // Canonical Custom Domain deployment keeps workers.dev disabled. Deploy with:
+  //   npx wrangler deploy --env custom-domain
+  "env": {
+    "custom-domain": {
+      "name": "stitch-physics-mcp",
+      "workers_dev": false,
+      "observability": {
+        "enabled": true
+      },
+      "secrets": {
+        "required": ["MCP_SERVER_URL", "AUTH_SECRET"]
+      },
+      "kv_namespaces": [
+        {
+          "binding": "OAUTH_KV"
+        }
+      ]
+    }
+  }
 }

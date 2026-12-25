@@ -3,7 +3,7 @@ import { describe, test } from "node:test";
 import { clientRedirect } from "../src/client-redirect.js";
 
 const CODE_LOCATION =
-  "https://oauth-redirect.googleusercontent.com/r/user_bound_custom-mcp-3d9f113000a95b800017a896?code=public%3Aabc%3Adef&state=st%22ate%3Cx%3E&iss=https%3A%2F%2Fstitch-physics.5900209.xyz";
+  "https://oauth-redirect.googleusercontent.com/r/user_bound_custom-mcp-example?code=public%3Aabc%3Adef&state=st%22ate%3Cx%3E&iss=https%3A%2F%2Fmcp.example.com";
 
 describe("clientRedirect", () => {
   test("returns a location 302 for ordinary redirect URIs", () => {
@@ -21,7 +21,7 @@ describe("clientRedirect", () => {
       "oauth-redirect-sandbox.googleusercontent.com",
       "oauth-redirect-test.googleusercontent.com",
     ]) {
-      const location = `https://${host}/r/user_bound_custom-mcp-abc?code=public%3Aabc%3Adef&state=xyz&iss=https%3A%2F%2Fstitch-physics.5900209.xyz`;
+      const location = `https://${host}/r/user_bound_custom-mcp-abc?code=public%3Aabc%3Adef&state=xyz&iss=https%3A%2F%2Fmcp.example.com`;
       const response = clientRedirect(location);
       assert.equal(response.status, 200, host);
       assert.equal(response.headers.get("location"), null, host);
@@ -35,7 +35,7 @@ describe("clientRedirect", () => {
     assert.ok(response.headers.get("content-type")?.startsWith("text/html"));
     const body = await response.text();
     const safe =
-      "https://oauth-redirect.googleusercontent.com/r/user_bound_custom-mcp-3d9f113000a95b800017a896?code=public%3Aabc%3Adef&amp;state=st%22ate%3Cx%3E&amp;iss=https%3A%2F%2Fstitch-physics.5900209.xyz";
+      "https://oauth-redirect.googleusercontent.com/r/user_bound_custom-mcp-example?code=public%3Aabc%3Adef&amp;state=st%22ate%3Cx%3E&amp;iss=https%3A%2F%2Fmcp.example.com";
     assert.ok(body.includes(`<meta http-equiv="refresh" content="0;url=${safe}">`));
     assert.ok(body.includes(`<a href="${safe}">Continue</a>`));
     assert.ok(!body.includes('state=st"ate<x>'));

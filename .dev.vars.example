@@ -1,8 +1,12 @@
 # Copy to .dev.vars for local development (`npm run dev`).
 # MCP_SERVER_URL is the exact public URL MCP clients use to reach /mcp.
-# Loopback http is accepted locally by workers-oauth-provider; production must be https.
+# For Deploy to Cloudflare, replace it on the setup page with your deployed
+# endpoint, e.g. https://<worker-name>.<your-subdomain>.workers.dev/mcp or
+# https://<your-domain>/mcp. Loopback http is accepted only locally.
 MCP_SERVER_URL="http://localhost:8787/mcp"
 
 # At least 32 characters. HMAC-SHA-256 key for the hidden CSRF token on /authorize.
-# Generate with: openssl rand -base64 32
-AUTH_SECRET="replace-with-a-random-secret-of-at-least-32-characters"
+# Generate with: openssl rand -hex 32
+# The short placeholder below is intentionally invalid so a deploy cannot ship
+# a known consent-signing key.
+AUTH_SECRET="replace-me"

@@ -1,6 +1,6 @@
 # Install, Deploy, and Operate Stitch Physics MCP
 
-This guide covers local installation, the Cloudflare Workers Builds deployment path (GitHub push → build → deploy → live verification through the Cloudflare API), the OAuth 2.1 setup used by Gemini Apps, and troubleshooting.
+This guide covers local installation (including the npm stdio package), the one-click Deploy to Cloudflare path for other accounts, the managed Workers Builds deployment path (GitHub push → build → deploy → live verification through the Cloudflare API), OAuth 2.1 for Gemini Apps, npm and MCP Registry publishing, and troubleshooting.
 
 Nothing in this repository contains account IDs, subdomains, email addresses, live Worker URLs, or credentials. Deployment-specific values are stored in Cloudflare and referenced by name from code and configuration.
 
@@ -19,8 +19,8 @@ Nothing in this repository contains account IDs, subdomains, email addresses, li
 | Permission (dashboard group) | API scope | Needed for |
 | --- | --- | --- |
 | Workers Scripts: Edit | `workers-scripts.write` | Reading deployments/versions, setting Worker secrets, attaching Custom Domains, toggling the `workers.dev` route. |
-| Workers KV Storage: Edit | `workers-kv-storage.write` | Creating/inspecting the `OAUTH_KV` namespace. |
-| Workers Builds Configuration: Read (or Edit) | `workers-ci.read` (or `workers-ci.write`) | Reading build configuration, build history, and build logs. |
+| Workers KV Storage: Edit | `workers-kv-storage.write` | Inspecting or administering the auto-provisioned `OAUTH_KV` namespace. |
+| Workers Builds Configuration: Edit | `workers-ci.write` (Read alone is `workers-ci.read`) | Reading build configuration, build history, and build logs, and updating the production deploy command. |
 | Workers Routes: Edit | `workers-routes.write` | Attaching Custom Domains and zone routes. |
 | Account Settings: Read, User Details: Read | — | Token and account introspection. |
 
@@ -35,7 +35,16 @@ npm install
 npm run typecheck
 npm test
 npm run check        # typecheck + tests
+npm run build        # compile dist/ for the npm bin
 ```
+
+### Published npm package (stdio)
+
+```sh
+npx -y stitch-physics-mcp
+```
+
+The package exposes the `stitch-physics-mcp` binary (`dist/index.js`), built by `npm run build` / `prepack` from `src/index.ts`. It needs only Node.js 22.19+ and the two runtime dependencies (`@modelcontextprotocol/server`, `zod`).
 
 ### Local stdio
 
@@ -62,7 +71,7 @@ MCP_BEARER_TOKEN="dev-secret" PORT=8787 npm run start:http
 cp .dev.vars.example .dev.vars
 # .dev.vars is gitignored and must contain:
 # MCP_SERVER_URL="http://localhost:8787/mcp"
-# AUTH_SECRET="<at least 32 characters>"
+# AUTH_SECRET="<at least 32 characters; generate with openssl rand -hex 32>"
 npm run dev
 ```
 
@@ -80,7 +89,7 @@ GitHub ──► Cloudflare Workers Builds
              1. Clone repo (production branch main)
              2. Automatic dependency install (package-lock.json)
              3. Build command (empty for this repo — no bundling step required)
-             4. Deploy command: npx wrangler deploy
+             4. Deploy command: npx wrangler deploy --env custom-domain
         │
         ▼
 wrangler reads wrangler.jsonc:
@@ -88,8 +97,9 @@ wrangler reads wrangler.jsonc:
   main: src/worker.ts
   compatibility_date: 2026-12-25
   compatibility_flags: ["global_fetch_strictly_public"]
-  secrets.required: ["MCP_SERVER_URL"]
-  kv_namespaces: [{ binding: "OAUTH_KV", id: "<namespace id>" }]
+  secrets.required: ["MCP_SERVER_URL", "AUTH_SECRET"]
+  kv_namespaces: [{ binding: "OAUTH_KV" }]
+  env.custom-domain: { name, workers_dev: false, kv_namespaces, secrets.required }
         │
         ▼
 New Worker version + active deployment
@@ -98,17 +108,17 @@ New Worker version + active deployment
 Key facts and quirks:
 
 - **Worker name must match.** Workers Builds fails if the Worker name in the Cloudflare dashboard does not equal `name` in `wrangler.jsonc` (`stitch-physics-mcp`).
-- **Builds settings live in Cloudflare, not in the repo.** Build command, deploy command, root directory, production branch, and build-time variables are stored by Workers Builds. The default deploy command is `npx wrangler deploy`; this project has no build step, so an empty build command is correct. Autoconfiguration only runs when no Wrangler configuration file exists.
+- **Builds settings live in Cloudflare, not in the repo.** Build command, deploy command, root directory, production branch, and build-time variables are stored by Workers Builds. The canonical production deploy command is `npx wrangler deploy --env custom-domain`; this selects the `custom-domain` environment with `workers_dev: false`. This project has no Worker build step, so an empty build command is correct. Autoconfiguration only runs when no Wrangler configuration file exists.
 - **Dependencies are installed automatically** during Workers Builds. `package.json` pins `packageManager` to an exact npm version so the lockfile stays in sync with the build image. Do not add an `engines.npm` pin expecting it to change npm; only `packageManager` does.
-- **`secrets.required` is validated by `wrangler deploy`.** If `MCP_SERVER_URL` is not set on the Worker before the build deploys, the build fails with a missing-secret error. Set the secret first.
-- **Secrets persist across code deploys.** The Worker secret `MCP_SERVER_URL` is not in `wrangler.jsonc`; it lives in Cloudflare and is read as `env.MCP_SERVER_URL`.
-- **Hostname configuration lives in Cloudflare.** `wrangler.jsonc` sets `workers_dev: false`, so `npx wrangler deploy` does not re-enable the `workers.dev` route. Production traffic reaches a Cloudflare **Custom Domain** attached to the Worker (`PUT /accounts/{account_id}/workers/domains`); a Worker Route alone requires an existing proxied DNS record. `MCP_SERVER_URL` must match the public URL clients call, and the MCP handler derives its allowed `Host` and browser `Origin` hostnames from that URL.
+- **`secrets.required` is validated by `wrangler deploy`.** If `MCP_SERVER_URL` or `AUTH_SECRET` is not set on the Worker before the build deploys, the build fails with a missing-secret error. Set both secrets first.
+- **Secrets persist across code deploys.** `MCP_SERVER_URL` and `AUTH_SECRET` are not in `wrangler.jsonc`; they live in Cloudflare and are read as `env.MCP_SERVER_URL` and `env.AUTH_SECRET`.
+- **Hostname configuration is split by environment.** The top-level environment sets `workers_dev: true` so a fresh repository cloned by the one-click **Deploy to Cloudflare** button gets a live `*.workers.dev` URL. The `custom-domain` environment sets `workers_dev: false`; production traffic for this Worker reaches a Cloudflare **Custom Domain** attached to the Worker (`PUT /accounts/{account_id}/workers/domains`), and the production build command selects that environment with `npx wrangler deploy --env custom-domain`. A Worker Route alone requires an existing proxied DNS record. `MCP_SERVER_URL` must match the public URL clients call, and the MCP handler derives its allowed `Host` and browser `Origin` hostnames from that URL.
 - **No Durable Objects, D1, or SQL.** All four tools are pure and stateless. The MCP handler builds a fresh `McpServer` for every request using `createMcpHandler` from `agents/mcp/server`; it serves MCP 2026-07-28 and 2025-era stateless clients. `McpAgent` is deprecated and not used. The only storage is the OAuth provider's KV namespace.
 - **`node:http` does not exist on Workers.** `src/http.ts` is Node-only. The Worker entry (`src/worker.ts`) uses the Workers `fetch` request/response model and the `agents/mcp/server` handler. `node:async_hooks` (used by the Agents handler for auth context) is available because compatibility dates on or after `2026-08-04` enable Node.js compatibility by default; do not add redundant `nodejs_compat` flags to new configs.
 - **`global_fetch_strictly_public` is required** because `clientIdMetadataDocumentEnabled: true` causes the OAuth provider to fetch client-supplied HTTPS metadata URLs (CIMD). The flag stops those fetches from using same-zone origin routing (SSRF protection). Without it, CIMD is silently not advertised.
 - **Build logs are retained for 90 days**; build timeout is 20 minutes. Failed builds can be retried from the dashboard.
-- **Previews**: pushes to non-production branches run `npx wrangler preview` by default. Previews use separate Preview settings for bindings/secrets; configure `OAUTH_KV` and `MCP_SERVER_URL` for Previews if you rely on them.
-- **The KV namespace ID is the one opaque resource id committed in `wrangler.jsonc`.** Wrangler has no environment-variable interpolation for binding IDs. The ID is not a credential and cannot access data without a token, but it is account-specific. Everything sensitive or identifying (public URL, custom domain, account ID, subdomain, email) stays out of the repo.
+- **Previews**: pushes to non-production branches run `npx wrangler preview` by default. Previews use separate Preview settings for bindings/secrets; configure `OAUTH_KV`, `MCP_SERVER_URL`, and `AUTH_SECRET` for Previews if you rely on them.
+- **KV namespace IDs are not committed.** `wrangler.jsonc` declares `{ "binding": "OAUTH_KV" }` without an `id`. On a new account (the one-click Deploy to Cloudflare path), Wrangler/Cloudflare auto-provisions the namespace and links it. On this existing Worker, Wrangler reads the Worker's current settings and inherits the existing `OAUTH_KV` binding by name, so OAuth clients and grants survive code deploys. Everything sensitive or identifying (public URL, custom domain, account ID, subdomain, email) stays out of the repo.
 
 ## 4. One-time Cloudflare setup
 
@@ -121,22 +131,23 @@ API="https://api.cloudflare.com/client/v4"
 AUTH="Authorization: Bearer ${CLOUDFLARE_API_TOKEN}"
 ```
 
-### 4.1 KV namespace for OAuth
+### 4.1 KV namespace for OAuth (automatic provisioning)
 
-Create the namespace (once):
-
-```sh
-curl -s -X POST -H "$AUTH" -H "Content-Type: application/json" \
-  --data '{"title":"stitch-physics-mcp-oauth"}' \
-  "$API/accounts/$ACCOUNT_ID/storage/kv/namespaces" | jq '.result | {id, title}'
-```
-
-Put the returned `id` into `wrangler.jsonc`:
+No manual creation or namespace ID is required. `wrangler.jsonc` declares the binding without an `id` in both the top-level and `custom-domain` environments:
 
 ```jsonc
 "kv_namespaces": [
-  { "binding": "OAUTH_KV", "id": "<namespace id>" }
+  { "binding": "OAUTH_KV" }
 ]
+```
+
+On a new account — for example, one created by a visitor using the **Deploy to Cloudflare** button — Cloudflare/Wrangler auto-provisions a KV namespace and links it. On the existing Worker, Wrangler reads the Worker's current settings and inherits the existing `OAUTH_KV` binding by matching binding name, so existing OAuth clients, codes, grants, and refresh tokens keep working. Do not hardcode an account-specific namespace ID in `wrangler.jsonc`; that breaks the one-click path for every other account.
+
+To list namespaces (requires Workers KV Storage Read/Edit):
+
+```sh
+curl -s -H "$AUTH" "$API/accounts/$ACCOUNT_ID/storage/kv/namespaces" \
+  | jq '.result[] | {id, title}'
 ```
 
 The `OAUTH_KV` binding stores OAuth clients, authorization codes, grants, refresh tokens, and hashed access tokens. Access tokens, refresh tokens, codes, and client secrets are stored only as hashes; props are AES-GCM encrypted with key material wrapped by the token.
@@ -193,7 +204,7 @@ curl -s -X PUT -H "$AUTH" -H "Content-Type: application/json" \
 - The endpoint is `PUT /accounts/{account_id}/workers/domains` (Attach Worker Domain). `POST` on that path returns `10405 Method not allowed for this authentication scheme`.
 - Cloudflare creates the DNS record automatically. Verify DNS resolves, then allow a moment for certificate provisioning before expecting HTTPS to complete.
 - Update `MCP_SERVER_URL` to `https://<your-domain>/mcp` when the hostname changes. If the public hostname and `MCP_SERVER_URL` disagree, discovery advertises the wrong `resource` and `/mcp` returns `401` after linking.
-- Keep `workers_dev: false` in `wrangler.jsonc` so builds do not re-enable the `workers.dev` route. If you do want `workers.dev` instead of a Custom Domain, enable it in Cloudflare and set `workers_dev: true`:
+- The top-level `wrangler.jsonc` environment sets `workers_dev: true` for one-click Deploy to Cloudflare clones. This Worker's canonical `custom-domain` environment sets `workers_dev: false`, and the production Workers Builds deploy command is `npx wrangler deploy --env custom-domain`, so builds do not re-enable the `workers.dev` route. If you want `workers.dev` active on this Worker instead, switch the production deploy command to `npx wrangler deploy` (top-level) and enable the route:
 
 ```sh
 curl -s -X POST -H "$AUTH" -H "Content-Type: application/json" \
@@ -207,7 +218,7 @@ The `createMcpHandler` wrapper derives `allowedHostnames` and `allowedOriginHost
 
 ### 4.5 GitHub → Workers Builds linkage
 
-In the Cloudflare dashboard: Worker `stitch-physics-mcp` → **Settings → Builds** → connect the GitHub repository, production branch `main`, root `/`, deploy command `npx wrangler deploy`, build command empty. Build settings are retained in Cloudflare.
+In the Cloudflare dashboard: Worker `stitch-physics-mcp` → **Settings → Builds** → connect the GitHub repository, production branch `main`, root `/`, deploy command `npx wrangler deploy --env custom-domain`, build command empty. Build settings are retained in Cloudflare.
 
 Confirm the linkage through the API (requires Workers CI Read):
 
@@ -220,7 +231,28 @@ curl -s -H "$AUTH" "$API/accounts/$ACCOUNT_ID/builds/workers/$WORKER_TAG" \
   | jq '.result | {git_repository, production_settings, auto_build_enabled, previews_enabled}'
 ```
 
-Expected shape: `git_repository.branch == "main"`, `production_settings.deploy_command == "npx wrangler deploy"`, `build_command == ""`.
+Expected shape: `git_repository.branch == "main"`, `production_settings.deploy_command == "npx wrangler deploy --env custom-domain"`, `build_command == ""`.
+
+### 4.6 Publishing to npm and the MCP Registry
+
+The npm package and MCP Registry manifest are checked in:
+
+- `package.json`: `name: "stitch-physics-mcp"`, `bin: { "stitch-physics-mcp": "./dist/index.js" }`, `mcpName: "io.github.rambalakrishnan/stitch-physics-mcp"`, `files: ["dist", "docs", "skills"]`, and a `prepack` script that runs `npm run build`.
+- `server.json`: official MCP Registry schema `2025-12-11`, matching `name`, `package.json` version, npm identifier, and `stdio` transport.
+
+```sh
+npm login                               # or configure NPM_TOKEN / granular token
+npm run check
+npm pack --dry-run                      # inspect tarball contents
+npm publish --access public             # publishes stitch-physics-mcp@1.0.0
+
+# After the npm version is publicly resolvable:
+mcp-publisher validate                  # validates server.json against the official registry
+mcp-publisher login github
+mcp-publisher publish
+```
+
+The MCP Registry is an explicit publish step, not an automatic git hook. Keep the version in `package.json`, `server.json`, and the npm package in lockstep for each release. `mcpName` in `package.json` must equal `name` in `server.json`; that is how the registry verifies npm package ownership.
 
 ## 5. Deploy by pushing
 
@@ -416,7 +448,7 @@ Common Gemini-specific failures:
 
 - Clients can revoke at `POST /oauth/token` with `token=<access-or-refresh-token>` and their client authentication (RFC 7009).
 - Disconnecting the app in Gemini/Google Account connections revokes from the client side.
-- To revoke everything, delete the KV keys in `OAUTH_KV` (prefixes include `client:`, `grant:`, `token:`) or create a fresh KV namespace and update the binding. With the API and `Workers KV Storage: Edit`, use `GET/POST /accounts/{account_id}/storage/kv/namespaces/{namespace_id}/keys` and the bulk delete endpoint.
+- To revoke everything, delete the KV keys in `OAUTH_KV` (prefixes include `client:`, `grant:`, `token:`) or recreate the namespace and bind it explicitly in Cloudflare. With the API and `Workers KV Storage: Edit`, use `GET/POST /accounts/{account_id}/storage/kv/namespaces/{namespace_id}/keys` and the bulk delete endpoint.
 - Optionally add a Cron Trigger calling `provider.purgeExpiredData(env)` to sweep expired/orphaned records; KV TTLs already remove expiring records.
 
 ## 8. Local end-to-end OAuth verification (curl outline)
@@ -447,11 +479,11 @@ Use the local Worker (`npm run dev`, `MCP_SERVER_URL=http://localhost:8787/mcp`)
 | Deploy fails: required secret missing | Workers Builds log | `secrets.required` validation failed; set both `MCP_SERVER_URL` and `AUTH_SECRET` before pushing. |
 | Build fails: `The name in your Wrangler configuration file ... must match` | Workers Builds log | Keep `name` in `wrangler.jsonc` equal to the dashboard Worker name. |
 | Build fails: `Missing entry-point` | Workers Builds log | Ensure `main` is `src/worker.ts` and the repo root is `/`. |
-| `404` / Cloudflare error `1042` on `*.workers.dev` | Live URL | The `workers.dev` route is disabled (or `workers_dev: false` in `wrangler.jsonc`). Use the configured Custom Domain, or enable the route (`POST .../subdomain` with `{"enabled":true}`) and flip `workers_dev`. |
+| `404` / Cloudflare error `1042` on `*.workers.dev` | Live URL | The `workers.dev` route is disabled. The canonical Worker deploys with `--env custom-domain`, whose `workers_dev: false` intentionally leaves it off; use the configured Custom Domain. For a `workers.dev` deployment (including one-click clones), deploy the top-level environment and enable the route (`POST .../subdomain` with `{"enabled":true}`). |
 | `NXDOMAIN` / hostname does not resolve | Custom domain | Only a Worker Route was created; attach a Cloudflare Custom Domain (`PUT /accounts/{id}/workers/domains`) or add a proxied DNS record for the route. |
 | `403` from `/mcp` on the custom domain | Host/Origin validation | `MCP_SERVER_URL` does not match the public hostname; set the secret to `https://<your-domain>/mcp` and redeploy. |
 | `401` on `/builds/*` even with Workers Scripts Edit | CF API | Builds endpoints require Workers CI Read/Write and a user-owned token. |
-| `401` on KV endpoints | CF API | Add Workers KV Storage Edit/Read; or create the namespace in the dashboard and paste its ID. |
+| `401` on KV endpoints | CF API | Add Workers KV Storage Edit/Read. The `OAUTH_KV` namespace is auto-provisioned on deploy; no namespace ID is committed to `wrangler.jsonc`. |
 | `Invalid redirect URI` with Gemini | `/authorize` | Confirm DCR registered Gemini's exact redirect URI; HTTPS only for non-loopback. |
 | `invalid_target` | `/authorize` or `/oauth/token` | The `resource` parameter must match `MCP_SERVER_URL` exactly (or be omitted). |
 | `invalid_token` on `/mcp` | Live requests | Token expired/revoked, wrong resource audience (`MCP_SERVER_URL` mismatch), or missing `Authorization: Bearer`. |
