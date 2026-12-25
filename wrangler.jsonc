@@ -1,0 +1,23 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "stitch-physics-mcp",
+  "main": "src/worker.ts",
+  // Compatibility date >= 2026-08-04 enables nodejs_compat v2 by default.
+  "compatibility_date": "2026-12-25",
+  // Required by workers-oauth-provider for Client ID Metadata Document fetches.
+  "compatibility_flags": ["global_fetch_strictly_public"],
+  "workers_dev": true,
+  "observability": {
+    "enabled": true
+  },
+  "secrets": {
+    // Deployment-specific values live in Worker secrets, never in the repo.
+    "required": ["MCP_SERVER_URL"]
+  },
+  "kv_namespaces": [
+    {
+      "binding": "OAUTH_KV",
+      "id": "83e24993dd3643bfa36d2560f4bf8091"
+    }
+  ]
+}

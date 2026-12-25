@@ -1,0 +1,4 @@
+# Copy to .dev.vars for local development (`npm run dev`).
+# MCP_SERVER_URL is the exact public URL MCP clients use to reach /mcp.
+# Loopback http is accepted locally by workers-oauth-provider; production must be https.
+MCP_SERVER_URL="http://localhost:8787/mcp"
