@@ -1,0 +1,418 @@
+# Install, Deploy, and Operate Stitch Physics MCP
+
+This guide covers local installation, the Cloudflare Workers Builds deployment path (GitHub push → build → deploy → live verification through the Cloudflare API), the OAuth 2.1 setup used by Gemini Apps, and troubleshooting.
+
+Nothing in this repository contains account IDs, subdomains, email addresses, live Worker URLs, or credentials. Deployment-specific values are stored in Cloudflare and referenced by name from code and configuration.
+
+## 1. Prerequisites
+
+| Requirement | Notes |
+| --- | --- |
+| Node.js | 22.19+; Node 24 is used by the Workers Builds image (`.nvmrc` pins 24). |
+| npm | `package.json` pins `packageManager: "npm@10.9.2"` to match the Workers Builds image and keep the lockfile reproducible. |
+| GitHub repository | Connected to the `stitch-physics-mcp` Worker through Cloudflare Workers Builds. |
+| Cloudflare account | Access to Workers, Workers KV, and Workers Builds for the account that owns the Worker. |
+| Cloudflare API token (automation) | User-owned token for Workers Builds API calls, plus the scopes listed below. |
+
+### Cloudflare API token permissions
+
+| Permission (dashboard group) | API scope | Needed for |
+| --- | --- | --- |
+| Workers Scripts: Edit | `workers-scripts.write` | Reading deployments/versions, setting Worker secrets, toggling the `workers.dev` route. |
+| Workers KV Storage: Edit | `workers-kv-storage.write` | Creating/inspecting the `OAUTH_KV` namespace. |
+| Workers Builds Configuration: Read (or Edit) | `workers-ci.read` (or `workers-ci.write`) | Reading build configuration, build history, and build logs. |
+| Workers Routes: Edit | `workers-routes.write` | Optional custom domains / routes. |
+| Account Settings: Read, User Details: Read | — | Token and account introspection. |
+
+Important Workers Builds API caveat: the Builds API **requires a user-owned API token** (an OAuth user session or a token created under *My Profile → API Tokens*). Account-owned tokens are rejected. Workers Builds endpoints accept a user-owned token carrying **Workers CI Read / Write** (`workers-ci.read` / `workers-ci.write`); some read endpoints also accept **Workers Metadata Read-Only** (`workers-scripts.metadata_read`).
+
+If the token can read scripts/deployments but returns `403` for `/builds/*`, the missing permission is *Workers Builds Configuration*. If KV calls return `401`, the missing permission is *Workers KV Storage*.
+
+## 2. Local installation
+
+```sh
+npm install
+npm run typecheck
+npm test
+npm run check        # typecheck + tests
+```
+
+### Local stdio
+
+```sh
+npm run start:stdio
+```
+
+The process speaks MCP over stdin/stdout; do not print logs to stdout in this mode. Point a local MCP client at `npx tsx /absolute/path/to/stitch-physics-mcp/src/index.ts`.
+
+### Local Node HTTP
+
+```sh
+# Optional bearer gate:
+MCP_BEARER_TOKEN="dev-secret" PORT=8787 npm run start:http
+```
+
+- Serves `http://127.0.0.1:8787/mcp` and `http://127.0.0.1:8787/health`.
+- Binds loopback only; validates `Host` and `Origin` against localhost (`localhostHostValidation`, `localhostOriginValidation` from `@modelcontextprotocol/node`).
+- Uses the upstream SDK v2 `createMcpHandler` + `toNodeHandler` adapter. This is a separate code path from the Worker (which uses `agents/mcp/server`).
+
+### Local Worker with real OAuth
+
+```sh
+cp .dev.vars.example .dev.vars
+# .dev.vars is gitignored and must contain:
+# MCP_SERVER_URL="http://localhost:8787/mcp"
+npm run dev
+```
+
+`wrangler dev` runs the Worker in the same `workerd` runtime used in production. The library accepts plain `http` only on loopback hosts for local development.
+
+Local browser caveat: the OAuth consent helpers set `__Host-oauth-*` cookies with `Secure; HttpOnly; SameSite=Lax`. Some browsers refuse `Secure` cookies on plain `http://localhost`, which makes the consent POST lose its binding cookie. Use MCP Inspector, a browser that treats localhost as a secure context, or curl with an explicit cookie jar when exercising the OAuth flow locally.
+
+## 3. How the Cloudflare deployment works
+
+```text
+git push origin main
+        │
+        ▼
+GitHub ──► Cloudflare Workers Builds
+             1. Clone repo (production branch main)
+             2. Automatic dependency install (package-lock.json)
+             3. Build command (empty for this repo — no bundling step required)
+             4. Deploy command: npx wrangler deploy
+        │
+        ▼
+wrangler reads wrangler.jsonc:
+  name: stitch-physics-mcp
+  main: src/worker.ts
+  compatibility_date: 2026-12-25
+  compatibility_flags: ["global_fetch_strictly_public"]
+  secrets.required: ["MCP_SERVER_URL"]
+  kv_namespaces: [{ binding: "OAUTH_KV", id: "<namespace id>" }]
+        │
+        ▼
+New Worker version + active deployment
+```
+
+Key facts and quirks:
+
+- **Worker name must match.** Workers Builds fails if the Worker name in the Cloudflare dashboard does not equal `name` in `wrangler.jsonc` (`stitch-physics-mcp`).
+- **Builds settings live in Cloudflare, not in the repo.** Build command, deploy command, root directory, production branch, and build-time variables are stored by Workers Builds. The default deploy command is `npx wrangler deploy`; this project has no build step, so an empty build command is correct. Autoconfiguration only runs when no Wrangler configuration file exists.
+- **Dependencies are installed automatically** during Workers Builds. `package.json` pins `packageManager` to an exact npm version so the lockfile stays in sync with the build image. Do not add an `engines.npm` pin expecting it to change npm; only `packageManager` does.
+- **`secrets.required` is validated by `wrangler deploy`.** If `MCP_SERVER_URL` is not set on the Worker before the build deploys, the build fails with a missing-secret error. Set the secret first.
+- **Secrets persist across code deploys.** The Worker secret `MCP_SERVER_URL` is not in `wrangler.jsonc`; it lives in Cloudflare and is read as `env.MCP_SERVER_URL`.
+- **No Durable Objects, D1, or SQL.** All four tools are pure and stateless. The MCP handler builds a fresh `McpServer` for every request using `createMcpHandler` from `agents/mcp/server`; it serves MCP 2026-07-28 and 2025-era stateless clients. `McpAgent` is deprecated and not used. The only storage is the OAuth provider's KV namespace.
+- **`node:http` does not exist on Workers.** `src/http.ts` is Node-only. The Worker entry (`src/worker.ts`) uses the Workers `fetch` request/response model and the `agents/mcp/server` handler. `node:async_hooks` (used by the Agents handler for auth context) is available because compatibility dates on or after `2026-08-04` enable Node.js compatibility by default; do not add redundant `nodejs_compat` flags to new configs.
+- **`global_fetch_strictly_public` is required** because `clientIdMetadataDocumentEnabled: true` causes the OAuth provider to fetch client-supplied HTTPS metadata URLs (CIMD). The flag stops those fetches from using same-zone origin routing (SSRF protection). Without it, CIMD is silently not advertised.
+- **Build logs are retained for 90 days**; build timeout is 20 minutes. Failed builds can be retried from the dashboard.
+- **Previews**: pushes to non-production branches run `npx wrangler preview` by default. Previews use separate Preview settings for bindings/secrets; configure `OAUTH_KV` and `MCP_SERVER_URL` for Previews if you rely on them.
+- **The KV namespace ID is the one opaque resource id committed in `wrangler.jsonc`.** Wrangler has no environment-variable interpolation for binding IDs. The ID is not a credential and cannot access data without a token, but it is account-specific. Everything sensitive or identifying (public URL, account ID, subdomain, email) stays out of the repo.
+
+## 4. One-time Cloudflare setup
+
+You can do these in the dashboard or with the Cloudflare API. Examples below use `curl` with a user-owned `CLOUDFLARE_API_TOKEN`; `jq` is assumed.
+
+```sh
+export CLOUDFLARE_API_TOKEN="<user-owned token>"
+export ACCOUNT_ID="<cloudflare account id>"
+API="https://api.cloudflare.com/client/v4"
+AUTH="Authorization: Bearer ${CLOUDFLARE_API_TOKEN}"
+```
+
+### 4.1 KV namespace for OAuth
+
+Create the namespace (once):
+
+```sh
+curl -s -X POST -H "$AUTH" -H "Content-Type: application/json" \
+  --data '{"title":"stitch-physics-mcp-oauth"}' \
+  "$API/accounts/$ACCOUNT_ID/storage/kv/namespaces" | jq '.result | {id, title}'
+```
+
+Put the returned `id` into `wrangler.jsonc`:
+
+```jsonc
+"kv_namespaces": [
+  { "binding": "OAUTH_KV", "id": "<namespace id>" }
+]
+```
+
+The `OAUTH_KV` binding stores OAuth clients, authorization codes, grants, refresh tokens, and hashed access tokens. Access tokens, refresh tokens, codes, and client secrets are stored only as hashes; props are AES-GCM encrypted with key material wrapped by the token.
+
+### 4.2 Required Worker secret: `MCP_SERVER_URL`
+
+Set the exact canonical URL clients use for the MCP endpoint (include the `/mcp` path). For the default `workers.dev` route of a Worker named `stitch-physics-mcp`:
+
+```text
+https://stitch-physics-mcp.<your-subdomain>.workers.dev/mcp
+```
+
+Set it without putting it in the repo:
+
+```sh
+curl -s -X PUT -H "$AUTH" -H "Content-Type: application/json" \
+  --data '{"name":"MCP_SERVER_URL","text":"https://stitch-physics-mcp.<your-subdomain>.workers.dev/mcp","type":"secret_text"}' \
+  "$API/accounts/$ACCOUNT_ID/workers/scripts/stitch-physics-mcp/secrets" | jq '{success, result}'
+```
+
+The URL must be canonical: lowercase scheme and host, `https` in production, no fragment, no userinfo, no default port. In local development `http://localhost:8787/mcp` is allowed.
+
+Why this is a secret and not a plain `vars` entry: the repository is public and the Worker hostname is deployment-specific. `secrets.required: ["MCP_SERVER_URL"]` in `wrangler.jsonc` makes Wrangler fail the deploy when the runtime value is missing. The same pattern works for any future non-sensitive deployment detail you prefer to keep out of git.
+
+To change it later, repeat the `PUT` and redeploy (or changing the secret creates a new version). Changing the URL changes the OAuth token audience; existing clients must re-authorize against the new resource URL.
+
+### 4.3 Public route (`workers.dev` or custom domain)
+
+Enable the `workers.dev` route for the Worker:
+
+```sh
+curl -s -X POST -H "$AUTH" -H "Content-Type: application/json" \
+  --data '{"enabled":true,"previews_enabled":true}' \
+  "$API/accounts/$ACCOUNT_ID/workers/scripts/stitch-physics-mcp/subdomain" | jq '.result'
+```
+
+If the route is disabled, requests to `*.workers.dev` fail with a 404 (Cloudflare error 1042) even though the Worker exists.
+
+The Workers `createMcpHandler` wrapper validates `Host` (and browser `Origin`) against localhost and the endpoint's `workers.dev` hostname by default. For a custom domain, pass `allowedHostnames` and `allowedOriginHostnames` to `createMcpHandler` in `src/worker.ts`, add the route/domain in Cloudflare (Workers Routes: Edit), and update the `MCP_SERVER_URL` secret to match. Browser clients still need a valid Origin; non-browser MCP clients send no Origin and remain valid.
+
+### 4.4 GitHub → Workers Builds linkage
+
+In the Cloudflare dashboard: Worker `stitch-physics-mcp` → **Settings → Builds** → connect the GitHub repository, production branch `main`, root `/`, deploy command `npx wrangler deploy`, build command empty. Build settings are retained in Cloudflare.
+
+Confirm the linkage through the API (requires Workers CI Read):
+
+```sh
+WORKER_TAG=$(curl -s -H "$AUTH" "$API/accounts/$ACCOUNT_ID/workers/scripts" \
+  | jq -r '.result[] | select(.id=="stitch-physics-mcp") | .tag')
+echo "$WORKER_TAG"
+
+curl -s -H "$AUTH" "$API/accounts/$ACCOUNT_ID/builds/workers/$WORKER_TAG" \
+  | jq '.result | {git_repository, production_settings, auto_build_enabled, previews_enabled}'
+```
+
+Expected shape: `git_repository.branch == "main"`, `production_settings.deploy_command == "npx wrangler deploy"`, `build_command == ""`.
+
+## 5. Deploy by pushing
+
+Do **not** run `wrangler deploy` from a laptop for the managed deployment. Commit and push to `main`; Workers Builds deploys:
+
+```sh
+git push origin main
+```
+
+If a push changes only build settings stored in Cloudflare (not repo files), trigger a production build with a Deploy Hook or the Builds API instead.
+
+## 6. Verify a deployment with the Cloudflare API
+
+Workers Builds identifies Workers by `script_tag` (an immutable hex tag), not by name. Builds and logs are kept for 90 days.
+
+### 6.1 Get the Worker tag
+
+```sh
+WORKER_TAG=$(curl -s -H "$AUTH" "$API/accounts/$ACCOUNT_ID/workers/scripts" \
+  | jq -r '.result[] | select(.id=="stitch-physics-mcp") | .tag')
+```
+
+### 6.2 List builds for the Worker
+
+```sh
+curl -s -H "$AUTH" "$API/accounts/$ACCOUNT_ID/builds/workers/$WORKER_TAG/builds" \
+  | jq '.result[] | {build_uuid, status, build_outcome, created_on, stopped_on, branch: .build_trigger_metadata.branch}' | head -40
+```
+
+`status` moves through initialization/running to stopped; `build_outcome` is `success` or `fail`. The response lists newest builds first.
+
+### 6.3 Get a build's status and logs
+
+```sh
+BUILD_UUID="<build uuid>"
+
+curl -s -H "$AUTH" "$API/accounts/$ACCOUNT_ID/builds/builds/$BUILD_UUID" \
+  | jq '.result | {status, build_outcome, created_on, stopped_on, build_trigger_metadata}'
+
+curl -s -H "$AUTH" "$API/accounts/$ACCOUNT_ID/builds/builds/$BUILD_UUID/logs" \
+  | jq '{truncated, cursor, lines: [.result.lines[] | {t: .[0], message: .[1]}]}'
+```
+
+The logs payload contains `lines` as `[timestampMilliseconds, text]` pairs, plus `cursor` for pagination and `truncated`. To page, call the same endpoint with `?cursor=<cursor>` while `truncated` is true.
+
+### 6.4 Confirm the live deployment and trace it to a build
+
+The newest successful build is not always what serves traffic (for example after a rollback or gradual deploy). Read the active deployment, take its version IDs, and look up the builds by version ID:
+
+```sh
+LIVE_VERSIONS=$(curl -s -H "$AUTH" \
+  "$API/accounts/$ACCOUNT_ID/workers/scripts/stitch-physics-mcp/deployments" \
+  | jq -c '.result.deployments[0].versions')
+echo "$LIVE_VERSIONS"
+
+VERSION_IDS=$(echo "$LIVE_VERSIONS" | jq -r '[.[].version_id] | join(",")')
+curl -s -H "$AUTH" "$API/accounts/$ACCOUNT_ID/builds/builds?version_ids=$VERSION_IDS" \
+  | jq '.result.builds'
+```
+
+A deployment entry's `source` is `workers_builds` when it came from the GitHub integration (the initial dashboard template used `dash_template`). `annotations` often include the triggering commit/message.
+
+### 6.5 Live endpoint checks
+
+```sh
+MCP_URL="https://stitch-physics-mcp.<your-subdomain>.workers.dev"
+
+curl -s "$MCP_URL/health" | jq
+# {"status":"ok","service":"stitch-physics-mcp"}
+
+curl -si -X POST "$MCP_URL/mcp" \
+  -H "Content-Type: application/json" \
+  -H "Accept: application/json, text/event-stream" \
+  --data '{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}' \
+  | head -20
+# HTTP/2 401 with WWW-Authenticate: Bearer realm="OAuth", resource_metadata="...", scope="mcp:read"
+
+curl -s "$MCP_URL/.well-known/oauth-authorization-server" | jq
+curl -s "$MCP_URL/.well-known/oauth-protected-resource/mcp" | jq
+```
+
+## 7. OAuth and Gemini Apps
+
+### 7.1 Topology
+
+This repository uses one Worker with the combined `OAuthProvider` from `@cloudflare/workers-oauth-provider` (1.5.0):
+
+- The Worker is both the **authorization server** (discovery, DCR, `/authorize`, `/oauth/token`, revocation) and the **resource server** (`/mcp`).
+- `apiRoute: "/mcp"` is protected; `apiHandler` forwards authenticated requests to the stateless MCP `createMcpHandler` with `ctx.props` and `ctx.auth` populated.
+- Everything else goes to `defaultHandler`, which owns `/authorize` and `/health`.
+- Configuration:
+  - `resourceMetadata.resource = env.MCP_SERVER_URL` (exact canonical `/mcp` URL; becomes every token's audience).
+  - `resourceMetadata.authorization_servers = [new URL(env.MCP_SERVER_URL).origin]`.
+  - `authorization_endpoint = /authorize`, `token_endpoint = /oauth/token`, `registration_endpoint = /oauth/register`, `revocation_endpoint = /oauth/token` (RFC 7009).
+  - `scopesSupported: ["mcp:read"]`, `requiredScopes: ["mcp:read"]`.
+  - `clientIdMetadataDocumentEnabled: true` (requires `global_fetch_strictly_public`).
+  - `refreshTokenIdleTTL: 2,592,000` (30 days idle) with the default 30-day grant lifetime; each refresh returns a rotated refresh token.
+  - Auth server issuer is derived per request from the origin of the configured token endpoint.
+
+Why a single Worker instead of the split `OAuthAuthorizationServer` + `OAuthResourceServer` shape? The library documents the split shape as recommended for multiple Workers/resources; `OAuthProvider` remains fully supported for one Worker that is both authorization server and its only resource. One repo, one Worker, one deploy, and one KV binding is the simplest safe topology here. There is no Service Binding, no second Worker to deploy, and token validation never leaves the Worker.
+
+The MCP handler is stateless, so no MCP protocol session, Durable Object, or SQL storage is involved. The only durable state is in `OAUTH_KV`.
+
+### 7.2 Discovery flow
+
+```mermaid
+sequenceDiagram
+    participant C as MCP client (Gemini)
+    participant W as Worker (OAuthProvider + MCP)
+    C->>W: POST /mcp (no token)
+    W-->>C: 401 + WWW-Authenticate: Bearer resource_metadata=".../.well-known/oauth-protected-resource/mcp", scope="mcp:read"
+    C->>W: GET /.well-known/oauth-protected-resource/mcp
+    W-->>C: resource, authorization_servers=[origin], scopes_supported=["mcp:read"]
+    C->>W: GET /.well-known/oauth-authorization-server
+    W-->>C: issuer, authorization_endpoint, token_endpoint, registration_endpoint, revocation_endpoint, code_challenge_methods_supported=["S256"], ...
+    C->>W: POST /oauth/register (RFC 7591, or CIMD URL client_id)
+    W-->>C: client_id (+ client_secret if confidential)
+    C->>W: Browser: GET /authorize?client_id&redirect_uri&response_type=code&code_challenge&code_challenge_method=S256&state&resource
+    W-->>C: Consent page (client name, publisher domain if CIMD, redirect host, scope mcp:read)
+    C->>W: Browser: POST /authorize decision=approve
+    W-->>C: 302 redirect_uri?code=...&state=...&iss=...
+    C->>W: POST /oauth/token (authorization_code + code_verifier)
+    W-->>C: access_token, refresh_token, expires_in, scope, resource
+    C->>W: POST /mcp with Authorization: Bearer access_token
+    W-->>C: MCP result (2026-07-28 or 2025 stateless lane)
+```
+
+Notes:
+
+- **PKCE S256 is mandatory for public clients.** Plain PKCE and implicit flow are rejected by the provider.
+- **DCR is enabled at `/oauth/register`** because Gemini currently requires a `registration_endpoint` in the discovery JSON even when CIMD is supported. DCR clients expire after 90 days (default) and renew while in use.
+- **CIMD** lets modern clients use an HTTPS URL with a path as `client_id`; the provider fetches and validates the document (5 KB / 10 s limit, HTTPS or loopback redirect URIs, exact redirect matching, cached in KV for resilience).
+- **Redirect URIs** must be HTTPS or loopback HTTP. Gemini's redirect URIs under `https://oauth-redirect.googleusercontent.com/r/*` (and the sandbox/test `/r/*` and `/a/*` variants) are accepted once registered by DCR.
+- **Refresh tokens rotate on use**; the previous token stays valid until its replacement is first used, so a client that loses a refresh response can retry.
+- **Tokens are resource-bound**: the `resource` value in the authorization and token requests must resolve to `MCP_SERVER_URL`; tokens for other resources are rejected.
+
+### 7.3 Consent page and identity model
+
+`GET /authorize` calls `parseAuthRequest()` (validates client, exact redirect URI, response type, resource, PKCE), `describeConsent()`, and `beginConsent()`. The rendered page:
+
+- escapes every client-supplied value (`clientName`, `clientDomain`, redirect host, scopes);
+- displays the client name, a warning that registration names are self-asserted unless a verified CIMD domain is present, the redirect hostname, a stronger warning for loopback redirects, and the `mcp:read` scope;
+- is bound to the browser with an HttpOnly, Secure, SameSite=Lax `__Host-` cookie and a single-use `handle` kept server-side in KV for 10 minutes;
+- forbids framing (`Content-Security-Policy` with `frame-ancestors 'none'`, plus `X-Frame-Options: DENY`);
+- has a strict CSP (`default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; base-uri 'none'`).
+
+`POST /authorize` accepts only `decision=approve|deny` and the handle. Deny returns `error=access_denied` to the client. Approve calls `approveConsent()` then `completeAuthorization()` with:
+
+- fixed `userId: "public"`;
+- the approved (requested) scope list;
+- `props: { userId: "public" }` (encrypted at rest; available to tools via `getMcpAuthContext()` if ever needed).
+
+There is **no login and no user account**: the four tools compute results from input only and never read personal data. OAuth here satisfies client requirements and gives a revocable, resource-bound credential, not access control over private data. Anyone who can reach `/authorize` and click Allow can grant themselves access. If you need an allowlist or real sign-in, either:
+
+- put Cloudflare Access in front of `/authorize` (browser login; keep `/mcp` reachable by the OAuth Bearer flow), or
+- switch the consent handler to `beginUpstream()` / `finishUpstream()` with GitHub, Google, or another identity provider and store the identity in `props` (requires provider OAuth client credentials as Worker secrets).
+
+Scope enforcement is intentionally trivial: `requiredScopes` advertises `mcp:read`; the handler does not perform per-tool scope checks because every tool has the same baseline access. The library advertises scopes but leaves enforcement to handler code.
+
+### 7.4 Gemini Apps setup
+
+Gemini Apps custom connectors require HTTPS, OAuth 2.1 authorization code + PKCE, and a `registration_endpoint` in authorization-server metadata; they support Dynamic Client Registration. Steps:
+
+1. Ensure the Worker has deployed with `MCP_SERVER_URL` set to the public HTTPS `/mcp` URL and that `/health` responds.
+2. In Gemini, enable **Gemini Apps Developer Mode** (or open Connected Apps / custom apps).
+3. Create a custom app, enter the `MCP_SERVER_URL` (`https://<host>/mcp`), leave manual client ID/secret blank, and connect.
+4. Choose **Dynamic Client Registration** if asked for a client authentication mode.
+5. Gemini performs discovery, registers a client at `/oauth/register`, opens `/authorize` in a browser, and completes the consent page. Click **Allow**.
+6. Verify the four tools appear in the available actions / schemas list and run a read-only test prompt.
+
+Common Gemini-specific failures:
+
+| Symptom | Likely cause |
+| --- | --- |
+| "Missing registration endpoint" / metadata rejected | `clientRegistrationEndpoint` not configured; it must be `/oauth/register` and visible in `/.well-known/oauth-authorization-server`. |
+| Authorization opens and immediately errors `invalid_scope` | Client requested a scope not in `scopesSupported`; use only `mcp:read` (advertised in the `401` challenge and protected-resource metadata). |
+| `invalid_redirect_uri` | Client's `redirect_uri` does not exactly match its DCR-registered list (loopback port rules apply; remote http is never accepted). |
+| 401 on every `/mcp` call after linking | `MCP_SERVER_URL` does not exactly match the URL Gemini calls (host/path/trailing slash matter), or the token was issued for another resource. |
+| Consent page loops locally | Secure `__Host-` cookie rejected over plain http; use https or a client that handles it. |
+
+### 7.5 Revocation and cleanup
+
+- Clients can revoke at `POST /oauth/token` with `token=<access-or-refresh-token>` and their client authentication (RFC 7009).
+- Disconnecting the app in Gemini/Google Account connections revokes from the client side.
+- To revoke everything, delete the KV keys in `OAUTH_KV` (prefixes include `client:`, `grant:`, `token:`) or create a fresh KV namespace and update the binding. With the API and `Workers KV Storage: Edit`, use `GET/POST /accounts/{account_id}/storage/kv/namespaces/{namespace_id}/keys` and the bulk delete endpoint.
+- Optionally add a Cron Trigger calling `provider.purgeExpiredData(env)` to sweep expired/orphaned records; KV TTLs already remove expiring records.
+
+## 8. Local end-to-end OAuth verification (curl outline)
+
+Use the local Worker (`npm run dev`, `MCP_SERVER_URL=http://localhost:8787/mcp`) and a throwaway loopback client redirect (for example `http://localhost:9999/cb`):
+
+1. `POST /oauth/register` with `client_name`, `redirect_uris`, `grant_types: ["authorization_code","refresh_token"]`, `response_types: ["code"]`, `token_endpoint_auth_method: "none"`. Save `client_id`.
+2. Generate a PKCE verifier/challenge (`S256` base64url SHA-256).
+3. `GET /authorize?client_id=...&redirect_uri=http://localhost:9999/cb&response_type=code&state=...&code_challenge=...&code_challenge_method=S256&resource=http://localhost:8787/mcp` with a cookie jar. Expect `200` HTML and `Set-Cookie: __Host-oauth-consent-...`.
+4. Extract the hidden `handle` from the HTML. `POST /authorize` with the cookie jar and form `handle=...&decision=approve`. Expect `302` to the redirect URI with `code`, `state`, `iss`.
+5. `POST /oauth/token` form-encoded with `grant_type=authorization_code`, `code`, `redirect_uri`, `client_id`, `code_verifier`. Expect `access_token`, `refresh_token`, `expires_in`, `scope`, `resource`.
+6. Call `POST /mcp` with `Authorization: Bearer <access_token>` (MCP JSON-RPC: `initialize`, `notifications/initialized`, `tools/list`, `tools/call`). Expect JSON or SSE depending on request/response mode.
+7. `POST /oauth/token` with `grant_type=refresh_token&refresh_token=...&client_id=...`. Expect a new access token and rotated refresh token.
+8. `POST /oauth/token` with `token=...` to revoke; confirm the access token now gets `401`.
+
+## 9. Local Node HTTP / stdio hardening notes
+
+- `src/http.ts` uses the localhost Host/Origin guards from `@modelcontextprotocol/node`. `MCP_BEARER_TOKEN` is a plain shared secret for local use; it is not used by the Worker (which uses OAuth).
+- The stdio entry (`src/index.ts`) performs no authentication; it inherits the local process's trust boundary.
+- Both local entries reuse `createStitchPhysicsMcpServer()` from `src/server.ts`, so tool registration is identical across transports.
+
+## 10. Troubleshooting matrix
+
+| Error | Where | Fix |
+| --- | --- | --- |
+| `MCP_SERVER_URL secret is required` at Worker startup | Worker module init | Set the Worker secret `MCP_SERVER_URL` to the exact public `/mcp` URL, then redeploy/refresh. |
+| Deploy fails: required secret missing | Workers Builds log | `secrets.required` validation failed; set `MCP_SERVER_URL` before pushing. |
+| Build fails: `The name in your Wrangler configuration file ... must match` | Workers Builds log | Keep `name` in `wrangler.jsonc` equal to the dashboard Worker name. |
+| Build fails: `Missing entry-point` | Workers Builds log | Ensure `main` is `src/worker.ts` and the repo root is `/`. |
+| `404` / Cloudflare error `1042` on `*.workers.dev` | Live URL | Enable the Worker's `workers.dev` route (`POST .../subdomain` with `enabled:true`). |
+| `401` on `/builds/*` even with Workers Scripts Edit | CF API | Builds endpoints require Workers CI Read/Write and a user-owned token. |
+| `401` on KV endpoints | CF API | Add Workers KV Storage Edit/Read; or create the namespace in the dashboard and paste its ID. |
+| `Invalid redirect URI` with Gemini | `/authorize` | Confirm DCR registered Gemini's exact redirect URI; HTTPS only for non-loopback. |
+| `invalid_target` | `/authorize` or `/oauth/token` | The `resource` parameter must match `MCP_SERVER_URL` exactly (or be omitted). |
+| `invalid_token` on `/mcp` | Live requests | Token expired/revoked, wrong resource audience (`MCP_SERVER_URL` mismatch), or missing `Authorization: Bearer`. |
+| CIMD clients rejected while DCR works | Metadata | Ensure `compatibility_flags` includes `global_fetch_strictly_public` and `clientIdMetadataDocumentEnabled: true`. |
+| Local browser consent loops | Local `/authorize` | Secure `__Host-` cookie over http; use https/MCP Inspector/curl jar. |
+| `node:http` import error on Workers | Build/bundle | Never import `src/http.ts` from the Worker; it is Node-only. |
+| Preview deploy fails on bindings/secrets | Preview build | Configure Preview settings with `OAUTH_KV` and `MCP_SERVER_URL`, or disable previews. |
+| Tests fail after schema change | Local | Run `npm run check`; update `tests/tools.test.ts` expectations if the contract changed intentionally. |
